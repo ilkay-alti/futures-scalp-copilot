@@ -47,11 +47,12 @@ async def scan_universe(
     universe = await client.fetch_universe_snapshot(top_n=settings.top_n_pairs)
     total = len(universe)
 
-    btc_5m, btc_15m = await asyncio.gather(
+    btc_5m, btc_15m, btc_1h = await asyncio.gather(
         client.fetch_ohlcv_df("BTC/USDT:USDT", "5m", limit=250),
         client.fetch_ohlcv_df("BTC/USDT:USDT", "15m", limit=250),
+        client.fetch_ohlcv_df("BTC/USDT:USDT", "1h", limit=250),
     )
-    btc_regime = evaluate_btc_regime(btc_5m, btc_15m, drop_live_bar=True)
+    btc_regime = evaluate_btc_regime(btc_5m, btc_15m, btc_1h=btc_1h, drop_live_bar=True)
 
     # Relax score threshold slightly in Stage 2 before OI/OB bonus points are added
     stage2_settings = settings.model_copy(update={"min_signal_score": max(40, settings.min_signal_score - 12)})
@@ -66,8 +67,7 @@ async def scan_universe(
             if pair.spread_pct > settings.max_spread_pct:
                 return None
             if pair.symbol == "BTC/USDT:USDT":
-                df5, df15 = btc_5m, btc_15m
-                df1h = await client.fetch_ohlcv_df(pair.symbol, "1h", limit=250)
+                df5, df15, df1h = btc_5m, btc_15m, btc_1h
             else:
                 df5, df15, df1h = await asyncio.gather(
                     client.fetch_ohlcv_df(pair.symbol, "5m", limit=250),
@@ -177,14 +177,15 @@ async def scan_single_symbol(
     pair_task = client.fetch_pair_snapshot(symbol)
     btc5_task = client.fetch_ohlcv_df("BTC/USDT:USDT", "5m", limit=250)
     btc15_task = client.fetch_ohlcv_df("BTC/USDT:USDT", "15m", limit=250)
+    btc1h_task = client.fetch_ohlcv_df("BTC/USDT:USDT", "1h", limit=250)
     df5_task = client.fetch_ohlcv_df(symbol, "5m", limit=250)
     df15_task = client.fetch_ohlcv_df(symbol, "15m", limit=250)
     df1h_task = client.fetch_ohlcv_df(symbol, "1h", limit=250)
 
-    pair, btc_5m, btc_15m, df5, df15, df1h = await asyncio.gather(
-        pair_task, btc5_task, btc15_task, df5_task, df15_task, df1h_task
+    pair, btc_5m, btc_15m, btc_1h, df5, df15, df1h = await asyncio.gather(
+        pair_task, btc5_task, btc15_task, btc1h_task, df5_task, df15_task, df1h_task
     )
-    btc_regime = evaluate_btc_regime(btc_5m, btc_15m, drop_live_bar=True)
+    btc_regime = evaluate_btc_regime(btc_5m, btc_15m, btc_1h=btc_1h, drop_live_bar=True)
     if pair is None:
         return SingleScanOutput(
             symbol=symbol,

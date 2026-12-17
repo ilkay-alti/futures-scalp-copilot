@@ -42,7 +42,8 @@ def _neutral_btc() -> BtcRegime:
         shock="NONE",
         last_close=90000.0,
         atr_5m=200.0,
-        summary_tr="Yükseliş Eğilimli | Şok Yok",
+        summary_tr="15d: Yükseliş | 1s Makro: Yükseliş | Şok Yok",
+        macro_1h_bias="BULLISH",
     )
 
 
@@ -60,7 +61,12 @@ def test_closed_candle_non_repainting() -> None:
 
 
 def test_setup_a_trend_pullback_long_and_risk_plan() -> None:
-    settings = Settings(min_signal_score=55, min_net_rr_tp2=1.25)
+    settings = Settings(
+        min_signal_score=55,
+        min_net_rr_tp2=1.25,
+        enable_session_filter=False,
+        block_vwap_reset_hours=False,
+    )
     df1h = _make_trend_df(n=230, start=80.0, step=0.35, freq="1h", vol=5000.0)
     df15m = _make_trend_df(n=230, start=100.0, step=0.25, freq="15min", vol=3000.0)
     df5m = _make_trend_df(n=230, start=120.0, step=0.12, freq="5min", vol=1000.0, wave_amp=1.2)
@@ -123,7 +129,13 @@ def test_setup_a_trend_pullback_long_and_risk_plan() -> None:
 
 
 def test_setup_b_extreme_reversal_15m() -> None:
-    settings = Settings(min_signal_score=55, min_net_rr_tp2=1.25)
+    settings = Settings(
+        min_signal_score=55,
+        min_net_rr_tp2=1.25,
+        enable_setup_b_reversal=True,
+        enable_session_filter=False,
+        block_vwap_reset_hours=False,
+    )
     # Ranging 1h (ADX <= 32)
     df1h = _make_trend_df(n=230, start=100.0, step=0.0, freq="1h", vol=5000.0, wave_amp=2.0)
     df15m = _make_trend_df(n=230, start=100.0, step=0.0, freq="15min", vol=2000.0, wave_amp=0.8)
@@ -168,7 +180,12 @@ def test_setup_b_extreme_reversal_15m() -> None:
 
 
 def test_setup_c_momentum_breakout_5m() -> None:
-    settings = Settings(min_signal_score=55, min_net_rr_tp2=1.25)
+    settings = Settings(
+        min_signal_score=55,
+        min_net_rr_tp2=1.25,
+        enable_session_filter=False,
+        block_vwap_reset_hours=False,
+    )
     df1h = _make_trend_df(n=230, start=80.0, step=0.2, freq="1h", vol=5000.0)
     df15m = _make_trend_df(n=230, start=100.0, step=0.2, freq="15min", vol=3000.0)
     df5m = _make_trend_df(n=230, start=120.0, step=0.02, freq="5min", vol=1000.0, wave_amp=0.8)
@@ -200,7 +217,7 @@ def test_setup_c_momentum_breakout_5m() -> None:
 
 
 def test_btc_shock_and_funding_veto() -> None:
-    settings = Settings()
+    settings = Settings(enable_session_filter=False, block_vwap_reset_hours=False)
     df1h = _make_trend_df(n=230, start=80.0, step=0.3, freq="1h")
     df15m = _make_trend_df(n=230, start=100.0, step=0.2, freq="15min")
     df5m = _make_trend_df(n=230, start=120.0, step=0.15, freq="5min")
@@ -297,7 +314,13 @@ def test_small_account_min_notional_and_adaptive_tp_split() -> None:
 
 
 def test_counter_btc_trend_veto_on_altcoins() -> None:
-    settings = Settings(min_signal_score=55, min_net_rr_tp2=1.25)
+    settings = Settings(
+        min_signal_score=55,
+        min_net_rr_tp2=1.25,
+        require_btc_1h_trend=False,
+        enable_session_filter=False,
+        block_vwap_reset_hours=False,
+    )
     df1h = _make_trend_df(n=230, start=80.0, step=0.35, freq="1h", vol=5000.0)
     df15m = _make_trend_df(n=230, start=100.0, step=0.25, freq="15min", vol=3000.0)
     df5m = _make_trend_df(n=230, start=120.0, step=0.12, freq="5min", vol=1000.0, wave_amp=1.2)
@@ -322,7 +345,7 @@ def test_counter_btc_trend_veto_on_altcoins() -> None:
         shock="NONE",
         last_close=43000.0,
         atr_5m=150.0,
-        summary_tr="Düşüş Eğilimli | Şok Yok",
+        summary_tr="15d: Düşüş | Şok Yok",
     )
     res = evaluate_symbol_setup(
         symbol="ETH/USDT:USDT",
@@ -337,3 +360,100 @@ def test_counter_btc_trend_veto_on_altcoins() -> None:
     )
     assert res.signal is None
     assert any("BTC 15d eğilimi ters yönde" in r for r in res.rejection_reasons_tr)
+
+    # Also verify BTC 1h macro veto when require_btc_1h_trend=True
+    s_macro = Settings(
+        min_signal_score=55,
+        min_net_rr_tp2=1.25,
+        require_btc_1h_trend=True,
+        enable_session_filter=False,
+        block_vwap_reset_hours=False,
+    )
+    neutral_15m_bear_1h = BtcRegime(
+        bias="BULLISH",
+        shock="NONE",
+        last_close=43000.0,
+        atr_5m=150.0,
+        summary_tr="15d: Yükseliş | 1s Makro: Düşüş",
+        macro_1h_bias="BEARISH",
+    )
+    res_macro = evaluate_symbol_setup(
+        symbol="ETH/USDT:USDT",
+        df_5m=df5m,
+        df_15m=df15m,
+        df_1h=df1h,
+        live_price=close_target,
+        btc_regime=neutral_15m_bear_1h,
+        deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
+        settings=s_macro,
+        drop_live_bar=True,
+    )
+    assert res_macro.signal is None
+    assert any("BTC 1s makro trendi" in r for r in res_macro.rejection_reasons_tr)
+
+
+def test_session_vwap_reset_and_1h_setup_c_and_setup_b_toggle() -> None:
+    # 1. VWAP reset hour (00:00-01:59 UTC) rejection
+    idx_vwap = pd.date_range("2026-12-09 05:00:00+00:00", periods=230, freq="5min")
+    df5_vwap = _make_trend_df(n=230, start=100.0, step=0.05, freq="5min")
+    df5_vwap.index = idx_vwap
+    df1h = _make_trend_df(n=230, start=80.0, step=0.2, freq="1h")
+    df15m = _make_trend_df(n=230, start=100.0, step=0.2, freq="15min")
+
+    res_vwap = evaluate_symbol_setup(
+        symbol="ETH/USDT:USDT",
+        df_5m=df5_vwap,
+        df_15m=df15m,
+        df_1h=df1h,
+        live_price=float(df5_vwap["close"].iloc[-2]),
+        btc_regime=_neutral_btc(),
+        deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
+        settings=Settings(block_vwap_reset_hours=True, enable_session_filter=False),
+        drop_live_bar=True,
+    )
+    assert res_vwap.signal is None
+    assert any("VWAP günlük sıfırlama" in r for r in res_vwap.rejection_reasons_tr)
+
+    # 2. Outside active session (e.g. 21:00 UTC) rejection
+    idx_late = pd.date_range("2026-12-09 02:00:00+00:00", periods=230, freq="5min")
+    df5_late = _make_trend_df(n=230, start=100.0, step=0.05, freq="5min")
+    df5_late.index = idx_late
+    res_late = evaluate_symbol_setup(
+        symbol="ETH/USDT:USDT",
+        df_5m=df5_late,
+        df_15m=df15m,
+        df_1h=df1h,
+        live_price=float(df5_late["close"].iloc[-2]),
+        btc_regime=_neutral_btc(),
+        deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
+        settings=Settings(block_vwap_reset_hours=True, enable_session_filter=True, session_start_utc=7, session_end_utc=16),
+        drop_live_bar=True,
+    )
+    assert res_late.signal is None
+    assert any("seansı dışı" in r for r in res_late.rejection_reasons_tr)
+
+    # 3. Setup C must reject LONG when 1h trend is bearish
+    df1h_bear = _make_trend_df(n=230, start=200.0, step=-0.25, freq="1h", vol=5000.0)
+    df5_c = _make_trend_df(n=230, start=120.0, step=0.02, freq="5min", vol=1000.0, wave_amp=0.8)
+    don_hi = float(df5_c.iloc[-22:-2]["high"].max())
+    sig_idx = df5_c.index[-2]
+    df5_c.loc[sig_idx, "open"] = don_hi - 0.1
+    df5_c.loc[sig_idx, "low"] = don_hi - 0.15
+    df5_c.loc[sig_idx, "close"] = don_hi + 0.12
+    df5_c.loc[sig_idx, "high"] = don_hi + 0.2
+    df5_c.loc[sig_idx, "volume"] = 2500.0
+    res_c = evaluate_symbol_setup(
+        symbol="BNB/USDT:USDT",
+        df_5m=df5_c,
+        df_15m=df15m,
+        df_1h=df1h_bear,
+        live_price=don_hi + 0.12,
+        btc_regime=_neutral_btc(),
+        deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
+        settings=Settings(min_signal_score=55, enable_session_filter=False, block_vwap_reset_hours=False),
+        drop_live_bar=True,
+    )
+    assert res_c.signal is None
+
+    # 4. Setup B disabled by default
+    assert Settings().enable_setup_b_reversal is False

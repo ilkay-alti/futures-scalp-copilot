@@ -26,6 +26,7 @@ class BtcRegime:
     last_close: float
     atr_5m: float
     summary_tr: str
+    macro_1h_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"] = "NEUTRAL"
 
 
 @dataclass
@@ -68,8 +69,13 @@ class ScanResult:
     rejection_reasons_tr: list[str] = field(default_factory=list)
 
 
-def evaluate_btc_regime(btc_5m: pd.DataFrame, btc_15m: pd.DataFrame, drop_live_bar: bool = True) -> BtcRegime:
-    """Evaluates BTC trend bias and sharp 5m impulse shocks."""
+def evaluate_btc_regime(
+    btc_5m: pd.DataFrame,
+    btc_15m: pd.DataFrame,
+    btc_1h: pd.DataFrame | None = None,
+    drop_live_bar: bool = True,
+) -> BtcRegime:
+    """Evaluates BTC 15m/5m regime, impulse shocks, and optional 1h macro EMA trend."""
     e5 = btc_5m if "atr14" in btc_5m.columns else enrich_indicators(btc_5m, drop_live_bar=drop_live_bar)
     e15 = btc_15m if "ema50" in btc_15m.columns else enrich_indicators(btc_15m, drop_live_bar=drop_live_bar)
 
@@ -87,13 +93,26 @@ def evaluate_btc_regime(btc_5m: pd.DataFrame, btc_15m: pd.DataFrame, drop_live_b
 
     if c15 > ema50_15 and c15 > vwap_15:
         bias: Literal["BULLISH", "BEARISH", "NEUTRAL"] = "BULLISH"
-        bias_tr = "Yükseliş Eğilimli"
+        bias_tr = "Yükseliş"
     elif c15 < ema50_15 and c15 < vwap_15:
         bias = "BEARISH"
-        bias_tr = "Düşüş Eğilimli"
+        bias_tr = "Düşüş"
     else:
         bias = "NEUTRAL"
-        bias_tr = "Yatay / Kararsız"
+        bias_tr = "Yatay"
+
+    macro_1h_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"] = "NEUTRAL"
+    macro_tr = "Nötr"
+    if btc_1h is not None and not btc_1h.empty:
+        e1h = btc_1h if "ema200" in btc_1h.columns else enrich_indicators(btc_1h, drop_live_bar=drop_live_bar)
+        if len(e1h) >= 200:
+            r1h = e1h.iloc[-1]
+            if float(r1h["close"]) > float(r1h["ema50"]) > float(r1h["ema200"]):
+                macro_1h_bias = "BULLISH"
+                macro_tr = "Yükseliş"
+            elif float(r1h["close"]) < float(r1h["ema50"]) < float(r1h["ema200"]):
+                macro_1h_bias = "BEARISH"
+                macro_tr = "Düşüş"
 
     move_1 = c5 - prev1
     move_2 = c5 - prev2
@@ -112,7 +131,8 @@ def evaluate_btc_regime(btc_5m: pd.DataFrame, btc_15m: pd.DataFrame, drop_live_b
         shock=shock,
         last_close=c5,
         atr_5m=atr5,
-        summary_tr=f"{bias_tr} | {shock_tr} (BTC: {c5:,.1f})",
+        summary_tr=f"15d: {bias_tr} | 1s Makro: {macro_tr} | {shock_tr} (BTC: {c5:,.1f})",
+        macro_1h_bias=macro_1h_bias,
     )
 
 
@@ -216,9 +236,10 @@ def _check_momentum_breakout(
     direction: Direction,
     row5: pd.Series,
     row15: pd.Series,
+    row1h: pd.Series,
     settings: Settings,
 ) -> tuple[bool, int, list[str]]:
-    """Setup C (5m): Donchian 20-bar breakout aligned with 15m trend and volume surge."""
+    """Setup C (5m): Donchian 20-bar breakout aligned with 1h + 15m trend and volume surge."""
     adx15 = float(row15["adx14"])
     if adx15 < settings.min_adx_15m or float(row5["vol_ratio"]) < 1.5:
         return False, 0, []
@@ -226,20 +247,22 @@ def _check_momentum_breakout(
         return False, 0, []
 
     if direction == "LONG":
+        trend_1h = float(row1h["close"]) > float(row1h["ema50"]) > float(row1h["ema200"])
         trend_15m = float(row15["close"]) > float(row15["ema50"]) > float(row15["ema200"])
         broke = float(row5["close"]) > float(row5["don_hi20"])
         rsi_ok = 55.0 <= float(row5["rsi14"]) <= 75.0
     else:
+        trend_1h = float(row1h["close"]) < float(row1h["ema50"]) < float(row1h["ema200"])
         trend_15m = float(row15["close"]) < float(row15["ema50"]) < float(row15["ema200"])
         broke = float(row5["close"]) < float(row5["don_lo20"])
         rsi_ok = 25.0 <= float(row5["rsi14"]) <= 45.0
 
-    if not (trend_15m and broke and rsi_ok):
+    if not (trend_1h and trend_15m and broke and rsi_ok):
         return False, 0, []
 
     base_score = 39 + (5 if float(row5["vol_ratio"]) >= 2.0 else 0)
     reasons = [
-        f"15d trend yönünde (ADX: {adx15:.1f}) 20 bar Donchian kırılımı",
+        f"1s ve 15d trend yönünde (ADX: {adx15:.1f}) 20 bar Donchian kırılımı",
         f"Yüksek kırılım hacmi ({float(row5['vol_ratio']):.2f}x) ve momentum RSI ({float(row5['rsi14']):.1f})",
     ]
     return True, base_score, reasons
@@ -354,6 +377,25 @@ def evaluate_symbol_setup(
             rejection_reasons_tr=[f"Bid/Ask makası çok geniş (%{deriv.spread_pct * 100:.3f} > %{settings.max_spread_pct * 100:.3f})"],
         )
 
+    if isinstance(e5.index, pd.DatetimeIndex):
+        last_ts = e5.index[-1]
+        utc_ts = last_ts.tz_convert("UTC") if last_ts.tz is not None else last_ts.tz_localize("UTC")
+        close_hour = (utc_ts + pd.Timedelta(minutes=5)).hour
+        if settings.block_vwap_reset_hours and close_hour in (0, 1):
+            return ScanResult(
+                symbol=symbol,
+                signal=None,
+                rejection_reasons_tr=["VWAP günlük sıfırlama saati (00:00–01:59 UTC / 03:00–04:59 TR)"],
+            )
+        if settings.enable_session_filter and not (settings.session_start_utc <= close_hour <= settings.session_end_utc):
+            return ScanResult(
+                symbol=symbol,
+                signal=None,
+                rejection_reasons_tr=[
+                    f"Aktif yüksek likidite seansı dışı ({settings.session_start_utc:02d}:00–{settings.session_end_utc:02d}:59 UTC)"
+                ],
+            )
+
     row5 = e5.iloc[-1]
     row15 = e15.iloc[-1]
     row1h = e1h.iloc[-1]
@@ -392,16 +434,32 @@ def evaluate_symbol_setup(
         ok_a, pts_a, reasons_a = _check_trend_pullback(dir_lit, row5, row15, row1h)
         if ok_a:
             matched.append(("TREND_PULLBACK", "5m", pts_a, reasons_a))
-        ok_b, pts_b, reasons_b = _check_extreme_reversal(dir_lit, e15, row1h)
-        if ok_b:
-            matched.append(("EXTREME_REVERSAL", "15m", pts_b, reasons_b))
-        ok_c, pts_c, reasons_c = _check_momentum_breakout(dir_lit, row5, row15, settings)
+        if settings.enable_setup_b_reversal:
+            ok_b, pts_b, reasons_b = _check_extreme_reversal(dir_lit, e15, row1h)
+            if ok_b:
+                matched.append(("EXTREME_REVERSAL", "15m", pts_b, reasons_b))
+        ok_c, pts_c, reasons_c = _check_momentum_breakout(dir_lit, row5, row15, row1h, settings)
         if ok_c:
             matched.append(("MOMENTUM_BREAKOUT", "5m", pts_c, reasons_c))
 
         if not matched:
-            rejections.append(f"{dir_lit}: Trend Geri Çekilmesi, Aşırı Uzama Dönüşü veya Kırılım koşulları oluşmadı")
+            rejections.append(f"{dir_lit}: Trend Geri Çekilmesi veya Momentum Kırılımı koşulları oluşmadı")
             continue
+
+        # Enforce BTC 1h macro trend alignment on trend setups (TREND_PULLBACK & MOMENTUM_BREAKOUT)
+        if settings.require_btc_1h_trend:
+            btc_macro_ok = (
+                (dir_lit == "LONG" and btc_regime.macro_1h_bias == "BULLISH")
+                or (dir_lit == "SHORT" and btc_regime.macro_1h_bias == "BEARISH")
+            )
+            if not btc_macro_ok:
+                non_trend = [m for m in matched if m[0] == "EXTREME_REVERSAL"]
+                if not non_trend:
+                    rejections.append(
+                        f"{dir_lit}: BTC 1s makro trendi ({btc_regime.macro_1h_bias}) yönü desteklemiyor"
+                    )
+                    continue
+                matched = non_trend
 
         # Veto counter-BTC trend setups on altcoins when BTC 15m bias is strongly opposite
         if not is_btc and (

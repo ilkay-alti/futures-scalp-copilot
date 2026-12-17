@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     taker_fee_pct: float = 0.0005
     slippage_pct: float = 0.0003
 
-    min_sl_pct: float = 0.0040
+    min_sl_pct: float = 0.0065
     max_sl_pct: float = 0.035
     min_net_rr_tp2: float = 1.25
     max_fee_to_sl_ratio: float = 0.30
@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     max_open_positions: int = 3
     max_same_direction_positions: int = 2
     daily_loss_limit_r: float = 3.0
+
+    enable_setup_b_reversal: bool = False
+    require_btc_1h_trend: bool = True
+    block_vwap_reset_hours: bool = True
+    enable_session_filter: bool = True
+    session_start_utc: int = 7
+    session_end_utc: int = 16
 
     @property
     def allowed_user_ids(self) -> set[int]:

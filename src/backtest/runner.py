@@ -69,7 +69,7 @@ class BacktestReport:
 
 def _close_ns(index: pd.DatetimeIndex, delta_minutes: int) -> np.ndarray:
     ts = index.tz_convert("UTC") if index.tz is not None else index.tz_localize("UTC")
-    return (ts + pd.Timedelta(minutes=delta_minutes)).asi8
+    return (ts + pd.Timedelta(minutes=delta_minutes)).as_unit("ns").asi8
 
 
 def run_backtest_on_dfs(
@@ -82,6 +82,7 @@ def run_backtest_on_dfs(
     settings: Settings,
     setup_filter: str = "all",
     min_notional: float = 5.0,
+    btc_1h: pd.DataFrame | None = None,
 ) -> BacktestReport:
     """Runs fast zero-lookahead historical replay on preloaded 5m/15m/1h DataFrames."""
     e5 = enrich_indicators(df_5m, drop_live_bar=False)
@@ -89,6 +90,7 @@ def run_backtest_on_dfs(
     e1h = enrich_indicators(df_1h, drop_live_bar=False)
     ebtc5 = enrich_indicators(btc_5m, drop_live_bar=False)
     ebtc15 = enrich_indicators(btc_15m, drop_live_bar=False)
+    ebtc1h = enrich_indicators(btc_1h, drop_live_bar=False) if btc_1h is not None else None
 
     if len(e5) < 220 or len(e15) < 215 or len(e1h) < 215:
         return BacktestReport(symbol=symbol, bars_5m=len(e5))
@@ -100,6 +102,7 @@ def run_backtest_on_dfs(
     close_1h_ns = _close_ns(e1h.index, 60)
     close_btc5_ns = _close_ns(ebtc5.index, 5)
     close_btc15_ns = _close_ns(ebtc15.index, 15)
+    close_btc1h_ns = _close_ns(ebtc1h.index, 60) if ebtc1h is not None else None
 
     # Vectorized pre-filter: skip bars that cannot trigger Setup A, B, or C
     idx15_all = np.searchsorted(close_15m_ns, close_5m_ns, side="right") - 1
@@ -142,9 +145,16 @@ def run_backtest_on_dfs(
         if idx15 < 209 or idx1h < 209 or idx_btc5 < 10 or idx_btc15 < 10:
             continue
 
+        btc1h_slice: pd.DataFrame | None = None
+        if ebtc1h is not None and close_btc1h_ns is not None:
+            idx_btc1h = int(np.searchsorted(close_btc1h_ns, t_close, side="right") - 1)
+            if idx_btc1h >= 200:
+                btc1h_slice = ebtc1h.iloc[max(0, idx_btc1h - 205) : idx_btc1h + 1]
+
         btc_regime = evaluate_btc_regime(
             ebtc5.iloc[max(0, idx_btc5 - 10) : idx_btc5 + 1],
             ebtc15.iloc[max(0, idx_btc15 - 10) : idx_btc15 + 1],
+            btc_1h=btc1h_slice,
             drop_live_bar=False,
         )
 
@@ -331,7 +341,7 @@ def simulate_portfolio_equity(
     max_open: int = 3,
     max_same_dir: int = 2,
 ) -> dict[str, Any]:
-    """Chronologically simulates compounding USDT portfolio enforcing open/correlation caps."""
+    """Chronologically simulates exit-time compounding USDT portfolio enforcing open/correlation caps."""
     all_trades = [t for r in reports for t in r.trades]
     all_trades.sort(key=lambda t: t.entry_time)
 
@@ -339,27 +349,37 @@ def simulate_portfolio_equity(
     peak = initial_equity
     max_dd_usdt = 0.0
     max_dd_pct = 0.0
-    active: list[BacktestTrade] = []
+    active: list[tuple[pd.Timestamp, str, float]] = []
     taken: list[BacktestTrade] = []
     skipped_corr = 0
 
-    for t in all_trades:
-        active = [a for a in active if a.exit_time > t.entry_time]
-        same_dir = sum(1 for a in active if a.direction == t.direction)
-        if len(active) >= max_open or same_dir >= max_same_dir:
-            skipped_corr += 1
-            continue
-        active.append(t)
-        taken.append(t)
-
-        risk_usd = equity * (risk_pct / 100.0)
-        equity += risk_usd * t.realized_r
+    def _settle(pnl_usd: float) -> None:
+        nonlocal equity, peak, max_dd_usdt, max_dd_pct
+        equity += pnl_usd
         if equity > peak:
             peak = equity
         dd_usd = peak - equity
         dd_pct = (dd_usd / peak * 100.0) if peak > 0 else 0.0
         max_dd_usdt = max(max_dd_usdt, dd_usd)
         max_dd_pct = max(max_dd_pct, dd_pct)
+
+    for t in all_trades:
+        closed_now = sorted([a for a in active if a[0] <= t.entry_time], key=lambda a: a[0])
+        for _, _, pnl_usd in closed_now:
+            _settle(pnl_usd)
+        active = [a for a in active if a[0] > t.entry_time]
+
+        same_dir = sum(1 for a in active if a[1] == t.direction)
+        if len(active) >= max_open or same_dir >= max_same_dir:
+            skipped_corr += 1
+            continue
+
+        risk_usd = equity * (risk_pct / 100.0)
+        active.append((t.exit_time, t.direction, risk_usd * t.realized_r))
+        taken.append(t)
+
+    for _, _, pnl_usd in sorted(active, key=lambda a: a[0]):
+        _settle(pnl_usd)
 
     wins = sum(1 for t in taken if t.realized_r > 0)
     gross_pos = sum(t.realized_r for t in taken if t.realized_r > 0)
@@ -400,9 +420,10 @@ async def run_backtest(
     bars_15m = max(300, bars_5m // 3 + 220)
     bars_1h = max(300, bars_5m // 12 + 220)
 
-    btc_5m, btc_15m = await asyncio.gather(
+    btc_5m, btc_15m, btc_1h = await asyncio.gather(
         client.fetch_ohlcv_paginated("BTC/USDT:USDT", "5m", bars_5m),
         client.fetch_ohlcv_paginated("BTC/USDT:USDT", "15m", bars_15m),
+        client.fetch_ohlcv_paginated("BTC/USDT:USDT", "1h", bars_1h),
     )
 
     reports: list[BacktestReport] = []
@@ -412,8 +433,7 @@ async def run_backtest(
             continue
         last_price = float(btc_5m["close"].iloc[-1]) if sym == "BTC/USDT:USDT" and not btc_5m.empty else 0.0
         if sym == "BTC/USDT:USDT":
-            df5, df15 = btc_5m, btc_15m
-            df1h = await client.fetch_ohlcv_paginated(sym, "1h", bars_1h)
+            df5, df15, df1h = btc_5m, btc_15m, btc_1h
         else:
             df5, df15, df1h = await asyncio.gather(
                 client.fetch_ohlcv_paginated(sym, "5m", bars_5m),
@@ -434,6 +454,7 @@ async def run_backtest(
                 settings,
                 setup_filter=setup_filter,
                 min_notional=min_notional,
+                btc_1h=btc_1h,
             )
         )
 

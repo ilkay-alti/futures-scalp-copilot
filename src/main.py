@@ -53,15 +53,23 @@ async def _run_backtest(
     equity: float | None,
     risk_pct: float | None,
     max_open: int | None,
+    maker: bool,
+    no_session: bool,
 ) -> int:
     settings = get_settings()
-    updates: dict[str, float | int] = {}
+    updates: dict[str, float | int | bool] = {}
     if equity is not None:
         updates["account_equity_usdt"] = equity
     if risk_pct is not None:
         updates["risk_per_trade_pct"] = risk_pct
     if max_open is not None:
         updates["max_open_positions"] = max_open
+    if maker:
+        updates["taker_fee_pct"] = 0.0002
+        updates["slippage_pct"] = 0.0001
+        updates["min_sl_pct"] = 0.0040
+    if no_session:
+        updates["enable_session_filter"] = False
     if updates:
         settings = settings.model_copy(update=updates)
 
@@ -94,13 +102,26 @@ def main() -> int:
     parser.add_argument("--equity", type=float, default=None, help="Backtest başlangıç kasası (USDT)")
     parser.add_argument("--risk", type=float, default=None, help="Backtest işlem başı risk yüzdesi")
     parser.add_argument("--max-open", type=int, default=None, help="Aynı anda açık maksimum pozisyon")
+    parser.add_argument("--maker", action="store_true", help="Limit/Maker (%0.02 komisyon + %0.01 kayma) ile backtest")
+    parser.add_argument("--no-session", action="store_true", help="07-16 UTC seans filtresini devre dışı bırak")
     args = parser.parse_args()
 
     if args.scan_once:
         return asyncio.run(_run_scan_once(args.symbol))
 
     if args.backtest:
-        return asyncio.run(_run_backtest(args.symbols, args.bars, args.setup, args.equity, args.risk, args.max_open))
+        return asyncio.run(
+            _run_backtest(
+                args.symbols,
+                args.bars,
+                args.setup,
+                args.equity,
+                args.risk,
+                args.max_open,
+                args.maker,
+                args.no_session,
+            )
+        )
 
     settings = get_settings()
     if not settings.telegram_bot_token.strip():

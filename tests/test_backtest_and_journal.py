@@ -234,3 +234,17 @@ def test_simulate_portfolio_equity_correlation_cap() -> None:
     assert sim["taken_trades"] == 2
     assert sim["skipped_corr"] == 1
     assert sim["final_equity"] > 100.0
+
+    # Overlapping trade must size off equity BEFORE earlier overlapping trade closes (exit-time compounding)
+    t_mid = pd.Timestamp("2026-12-16 10:15:00+00:00")
+    t_end1 = pd.Timestamp("2026-12-16 10:30:00+00:00")
+    t_end2 = pd.Timestamp("2026-12-16 10:40:00+00:00")
+    t_after = pd.Timestamp("2026-12-16 10:45:00+00:00")
+    overlap = [
+        BacktestTrade("ETH/USDT:USDT", t0, t_end1, "LONG", "MOMENTUM_BREAKOUT", 80, 2000, 1980, 2024, 2040, 2060, "TP3", 2.0, True),
+        BacktestTrade("SOL/USDT:USDT", t_mid, t_end2, "SHORT", "MOMENTUM_BREAKOUT", 80, 100, 101, 98.8, 98, 97, "TP3", 2.0, True),
+        BacktestTrade("BNB/USDT:USDT", t_after, t_after + pd.Timedelta(minutes=10), "LONG", "MOMENTUM_BREAKOUT", 80, 500, 495, 506, 510, 515, "TP3", 1.0, True),
+    ]
+    sim2 = simulate_portfolio_equity([BacktestReport("OV", 300, overlap)], initial_equity=100.0, risk_pct=10.0, max_open=3, max_same_dir=2)
+    # Trade 1 risk=10 -> +20; Trade 2 overlaps so risk ALSO=10 -> +20 (eq=140); Trade 3 opens after both exit so risk=14 -> +14 -> final=154.0
+    assert round(sim2["final_equity"], 2) == 154.00
