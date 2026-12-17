@@ -31,6 +31,7 @@ class TradePlan:
     risk_usdt: float
     notional_usdt: float
     margin_usdt: float
+    quantity_coin: float = 0.0
     reasons_tr: list[str] = field(default_factory=list)
     btc_summary_tr: str = ""
     funding_rate: float = 0.0
@@ -116,6 +117,8 @@ def build_trade_plan(signal: SetupSignal, settings: Settings) -> tuple[TradePlan
         risk_usdt = notional_usdt * denom
         reasons.append("Teminat %50 sınırına göre pozisyon ölçeklendi")
 
+    quantity_coin = notional_usdt / entry
+
     return (
         TradePlan(
             symbol=signal.symbol,
@@ -141,6 +144,7 @@ def build_trade_plan(signal: SetupSignal, settings: Settings) -> tuple[TradePlan
             risk_usdt=risk_usdt,
             notional_usdt=notional_usdt,
             margin_usdt=margin_usdt,
+            quantity_coin=quantity_coin,
             reasons_tr=reasons,
             btc_summary_tr=signal.btc_regime.summary_tr,
             funding_rate=signal.deriv.funding_rate,

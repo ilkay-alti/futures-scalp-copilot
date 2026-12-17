@@ -36,10 +36,25 @@ STATUS_LABELS_TR = {
 }
 
 
+def _binance_futures_url(symbol: str) -> str:
+    """Converts CCXT perp symbol like 'BTC/USDT:USDT' to Binance Futures URL."""
+    pair = symbol.split(":")[0].replace("/", "").upper()
+    return f"https://www.binance.com/tr/futures/{pair}"
+
+
+def _fmt_qty(qty: float) -> str:
+    if qty >= 100:
+        return f"{qty:.1f}"
+    if qty >= 1:
+        return f"{qty:.3f}"
+    return f"{qty:.5f}"
+
+
 def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str]) -> str:
     dir_emoji = "🟢" if plan.direction == "LONG" else "🔴"
     dir_tr = "LONG (ALIŞ)" if plan.direction == "LONG" else "SHORT (SATIŞ)"
     p = lambda val: price_fmt(plan.symbol, val)
+    qty = plan.quantity_coin if plan.quantity_coin > 0 else (plan.notional_usdt / max(1e-9, plan.entry_price))
 
     oi_txt = f"%{plan.oi_delta_15m_pct:+.2f}" if plan.oi_delta_15m_pct is not None else "Veri yok"
     ob_txt = f"{plan.orderbook_imbalance:+.2f}" if plan.orderbook_imbalance is not None else "Veri yok"
@@ -51,13 +66,13 @@ def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str
         f"📌 <b>Kurulum:</b> {html.escape(plan.setup_name_tr)} | <b>Skor:</b> {plan.score}/100\n\n"
         f"🎯 <b>Giriş Bölgesi:</b> <code>{p(plan.entry_zone_low)}</code> - <code>{p(plan.entry_zone_high)}</code> "
         f"(Anlık: <code>{p(plan.entry_price)}</code>)\n"
-        f"🛑 <b>Stop Loss:</b> <code>{p(plan.stop_loss)}</code> (-%{plan.sl_pct * 100:.2f})\n"
+        f"🛑 <b>Stop (Mark):</b> <code>{p(plan.stop_loss)}</code> (-%{plan.sl_pct * 100:.2f})\n"
         f"✅ <b>TP1 (%40 | Stop→{p(plan.sl_after_tp1)}):</b> <code>{p(plan.tp1)}</code> (Net {plan.net_rr_tp1:.2f}R)\n"
         f"✅ <b>TP2 (%40 | Stop→BE):</b> <code>{p(plan.tp2)}</code> (Net {plan.net_rr_tp2:.2f}R)\n"
         f"✅ <b>TP3 (%20):</b> <code>{p(plan.tp3)}</code> (Net {plan.net_rr_tp3:.2f}R)\n\n"
-        f"⚖️ <b>Güvenli Kaldıraç:</b> {plan.recommended_leverage}x (İzole)\n"
-        f"💰 <b>Pozisyon Büyüklüğü:</b> ${plan.notional_usdt:,.1f} "
-        f"(Teminat: ${plan.margin_usdt:,.1f} | Risk: ${plan.risk_usdt:,.2f})\n"
+        f"⚡ <b>Hızlı Emir Bileti (Tek Dokunuş Kopyala):</b>\n"
+        f"• Tutar (USDT): <code>{plan.notional_usdt:.1f}</code> | Miktar: <code>{_fmt_qty(qty)}</code>\n"
+        f"• Kaldıraç: <code>{plan.recommended_leverage}x</code> (İzole) | Teminat: <code>{plan.margin_usdt:.1f}</code> | Risk: ${plan.risk_usdt:,.2f}\n\n"
         f"📊 <b>Türev Veri:</b> Fonlama %{plan.funding_rate * 100:+.4f} | 15d OI: {oi_txt} | Emir Dengesi: {ob_txt}\n"
         f"🌐 <b>BTC Durumu:</b> {html.escape(plan.btc_summary_tr)}\n\n"
         f"<b>Gerekçe:</b>\n{reasons_html}"
@@ -127,6 +142,9 @@ class ScalpTelegramBot:
         return InlineKeyboardMarkup(
             [
                 [
+                    InlineKeyboardButton("⚡ Binance'te Aç", url=_binance_futures_url(symbol)),
+                ],
+                [
                     InlineKeyboardButton("✅ Onayla", callback_data=f"approve:{plan_key}"),
                     InlineKeyboardButton("❌ Reddet", callback_data=f"reject:{plan_key}"),
                 ],
@@ -137,13 +155,16 @@ class ScalpTelegramBot:
             ]
         )
 
-    def _approved_keyboard(self, plan_key: str, sig_id: int) -> InlineKeyboardMarkup:
+    def _approved_keyboard(self, plan_key: str, sig_id: int, symbol: str) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             [
                 [
+                    InlineKeyboardButton("⚡ Binance'te Aç", url=_binance_futures_url(symbol)),
+                ],
+                [
                     InlineKeyboardButton("📊 Grafik", callback_data=f"chart:{plan_key}"),
                     InlineKeyboardButton("🛑 Pozisyonu Kapat", callback_data=f"close:{sig_id}"),
-                ]
+                ],
             ]
         )
 
@@ -487,7 +508,7 @@ class ScalpTelegramBot:
             await cq.edit_message_text(
                 f"{card}\n\n✅ <b>ONAYLANDI (#{sig_id})</b> — Portföye eklendi, TP/SL otomatik takip ediliyor.{warn}",
                 parse_mode=ParseMode.HTML,
-                reply_markup=self._approved_keyboard(arg, sig_id),
+                reply_markup=self._approved_keyboard(arg, sig_id, plan.symbol),
             )
             return
 

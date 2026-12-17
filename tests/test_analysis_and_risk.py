@@ -111,6 +111,12 @@ def test_setup_a_trend_pullback_long_and_risk_plan() -> None:
     assert plan.stop_loss < plan.sl_after_tp1 < plan.entry_price < plan.tp1 < plan.tp2 < plan.tp3
     assert plan.net_rr_tp2 >= settings.min_net_rr_tp2
     assert plan.recommended_leverage <= max(1, int(1.0 / (plan.sl_pct * 2.2)))
+    assert plan.quantity_coin > 0
+
+    from src.bot.telegram_app import _binance_futures_url, format_signal_card_tr
+    assert _binance_futures_url("BTC/USDT:USDT") == "https://www.binance.com/tr/futures/BTCUSDT"
+    card_html = format_signal_card_tr(plan, lambda _s, v: f"{v:.2f}")
+    assert "Hızlı Emir Bileti" in card_html
 
     png_buf = render_signal_chart(df5m, plan)
     assert png_buf.getvalue().startswith(b"\x89PNG")
