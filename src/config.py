@@ -1,0 +1,45 @@
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    telegram_bot_token: str = ""
+    telegram_allowed_user_ids: str = ""
+
+    top_n_pairs: int = 30
+    account_equity_usdt: float = 1000.0
+    risk_per_trade_pct: float = 1.0
+    max_leverage: int = 20
+
+    taker_fee_pct: float = 0.0005
+    slippage_pct: float = 0.0003
+
+    min_sl_pct: float = 0.0040
+    max_sl_pct: float = 0.035
+    min_net_rr_tp2: float = 1.25
+    max_fee_to_sl_ratio: float = 0.30
+    max_spread_pct: float = 0.0005
+    min_adx_15m: float = 20.0
+    min_signal_score: int = 60
+    signal_expiry_hours: int = 12
+
+    db_path: str = "data/signals.db"
+    ohlcv_cache_ttl_sec: int = 30
+
+    @property
+    def allowed_user_ids(self) -> set[int]:
+        if not self.telegram_allowed_user_ids.strip():
+            return set()
+        result: set[int] = set()
+        for part in self.telegram_allowed_user_ids.split(","):
+            part = part.strip()
+            if part.isdigit():
+                result.add(int(part))
+        return result
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

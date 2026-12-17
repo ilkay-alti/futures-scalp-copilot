@@ -1,0 +1,250 @@
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from src.analysis.indicators import enrich_indicators
+from src.analysis.scorer import (
+    BtcRegime,
+    DerivativesSnapshot,
+    SetupSignal,
+    evaluate_symbol_setup,
+)
+from src.bot.chart import render_signal_chart
+from src.config import Settings
+from src.risk.planner import build_trade_plan
+
+
+def _make_trend_df(
+    n: int = 240,
+    start: float = 100.0,
+    step: float = 0.25,
+    freq: str = "5min",
+    vol: float = 1000.0,
+    wave_amp: float = 0.0,
+) -> pd.DataFrame:
+    idx = pd.date_range("2026-12-10 00:00:00+00:00", periods=n, freq=freq)
+    wave = wave_amp * np.sin(np.arange(n) * 0.45) if wave_amp > 0 else 0.0
+    closes = start + np.arange(n) * step + wave
+    opens = closes - step * 0.6
+    highs = np.maximum(opens, closes) + abs(step) * 0.8 + 0.15
+    lows = np.minimum(opens, closes) - abs(step) * 0.8 - 0.15
+    vols = np.full(n, vol, dtype=float)
+    return pd.DataFrame(
+        {"open": opens, "high": highs, "low": lows, "close": closes, "volume": vols},
+        index=idx,
+    )
+
+
+def _neutral_btc() -> BtcRegime:
+    return BtcRegime(
+        bias="BULLISH",
+        shock="NONE",
+        last_close=90000.0,
+        atr_5m=200.0,
+        summary_tr="Yükseliş Eğilimli | Şok Yok",
+    )
+
+
+def test_closed_candle_non_repainting() -> None:
+    df = _make_trend_df(n=230, step=0.2)
+    base_enriched = enrich_indicators(df, drop_live_bar=True)
+    df_mutated = df.copy()
+    df_mutated.iloc[-1, df_mutated.columns.get_loc("close")] = 9999.0
+    df_mutated.iloc[-1, df_mutated.columns.get_loc("high")] = 9999.0
+    mutated_enriched = enrich_indicators(df_mutated, drop_live_bar=True)
+
+    assert len(base_enriched) == 229
+    assert float(base_enriched["ema200"].iloc[-1]) == float(mutated_enriched["ema200"].iloc[-1])
+    assert float(base_enriched["rsi14"].iloc[-1]) == float(mutated_enriched["rsi14"].iloc[-1])
+
+
+def test_setup_a_trend_pullback_long_and_risk_plan() -> None:
+    settings = Settings(min_signal_score=55, min_net_rr_tp2=1.25)
+    df1h = _make_trend_df(n=230, start=80.0, step=0.35, freq="1h", vol=5000.0)
+    df15m = _make_trend_df(n=230, start=100.0, step=0.25, freq="15min", vol=3000.0)
+    df5m = _make_trend_df(n=230, start=120.0, step=0.12, freq="5min", vol=1000.0, wave_amp=1.2)
+
+    for offset, drop in [(-5, 0.25), (-4, 0.5), (-3, 0.7)]:
+        idx_p = df5m.index[offset]
+        df5m.loc[idx_p, "close"] = float(df5m.loc[idx_p, "close"]) - drop
+        df5m.loc[idx_p, "open"] = float(df5m.loc[idx_p, "close"]) + 0.2
+        df5m.loc[idx_p, "low"] = float(df5m.loc[idx_p, "close"]) - 0.3
+
+    pre = enrich_indicators(df5m.iloc[:-1], drop_live_bar=False)
+    vwap_val = float(pre["vwap"].iloc[-1])
+    ema20_val = float(pre["ema20"].iloc[-1])
+    close_target = max(vwap_val, ema20_val) + 0.35
+
+    idx_sig = df5m.index[-2]
+    df5m.loc[idx_sig, "open"] = close_target - 0.35
+    df5m.loc[idx_sig, "low"] = ema20_val - 0.10
+    df5m.loc[idx_sig, "close"] = close_target
+    df5m.loc[idx_sig, "high"] = close_target + 0.2
+    df5m.loc[idx_sig, "volume"] = 2200.0
+
+    deriv = DerivativesSnapshot(
+        funding_rate=0.0001,
+        spread_pct=0.0002,
+        oi_delta_15m_pct=1.2,
+        orderbook_imbalance=0.25,
+    )
+    scan = evaluate_symbol_setup(
+        symbol="ETH/USDT:USDT",
+        df_5m=df5m,
+        df_15m=df15m,
+        df_1h=df1h,
+        live_price=close_target,
+        btc_regime=_neutral_btc(),
+        deriv=deriv,
+        settings=settings,
+        drop_live_bar=True,
+    )
+    assert scan.signal is not None
+    assert scan.signal.direction == "LONG"
+    assert scan.signal.setup_type == "TREND_PULLBACK"
+    assert scan.signal.signal_tf == "5m"
+
+    plan, err = build_trade_plan(scan.signal, settings)
+    assert err is None
+    assert plan is not None
+    assert plan.stop_loss < plan.sl_after_tp1 < plan.entry_price < plan.tp1 < plan.tp2 < plan.tp3
+    assert plan.net_rr_tp2 >= settings.min_net_rr_tp2
+    assert plan.recommended_leverage <= max(1, int(1.0 / (plan.sl_pct * 2.2)))
+
+    png_buf = render_signal_chart(df5m, plan)
+    assert png_buf.getvalue().startswith(b"\x89PNG")
+
+
+def test_setup_b_extreme_reversal_15m() -> None:
+    settings = Settings(min_signal_score=55, min_net_rr_tp2=1.25)
+    # Ranging 1h (ADX <= 32)
+    df1h = _make_trend_df(n=230, start=100.0, step=0.0, freq="1h", vol=5000.0, wave_amp=2.0)
+    df15m = _make_trend_df(n=230, start=100.0, step=0.0, freq="15min", vol=2000.0, wave_amp=0.8)
+    df5m = _make_trend_df(n=230, start=100.0, step=0.0, freq="5min", vol=1000.0, wave_amp=0.3)
+
+    # Sharp flush on 15m bar -3 (prev closed bar) then bullish reversal close on bar -2 (latest closed bar)
+    for k, drop in [(-6, 1.5), (-5, 3.0), (-4, 5.0), (-3, 8.5)]:
+        idx_k = df15m.index[k]
+        c = 100.0 - drop
+        df15m.loc[idx_k, "open"] = c + 0.8
+        df15m.loc[idx_k, "close"] = c
+        df15m.loc[idx_k, "high"] = c + 1.0
+        df15m.loc[idx_k, "low"] = c - 0.5
+        df15m.loc[idx_k, "volume"] = 4000.0
+
+    sig_idx = df15m.index[-2]
+    df15m.loc[sig_idx, "open"] = 91.5
+    df15m.loc[sig_idx, "low"] = 91.0
+    df15m.loc[sig_idx, "close"] = 93.2
+    df15m.loc[sig_idx, "high"] = 93.5
+    df15m.loc[sig_idx, "volume"] = 5000.0
+
+    scan = evaluate_symbol_setup(
+        symbol="SOL/USDT:USDT",
+        df_5m=df5m,
+        df_15m=df15m,
+        df_1h=df1h,
+        live_price=93.2,
+        btc_regime=_neutral_btc(),
+        deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
+        settings=settings,
+        drop_live_bar=True,
+    )
+    assert scan.signal is not None
+    assert scan.signal.direction == "LONG"
+    assert scan.signal.setup_type == "EXTREME_REVERSAL"
+    assert scan.signal.signal_tf == "15m"
+
+    plan, err = build_trade_plan(scan.signal, settings)
+    assert err is None and plan is not None
+    assert plan.signal_tf == "15m"
+
+
+def test_setup_c_momentum_breakout_5m() -> None:
+    settings = Settings(min_signal_score=55, min_net_rr_tp2=1.25)
+    df1h = _make_trend_df(n=230, start=80.0, step=0.2, freq="1h", vol=5000.0)
+    df15m = _make_trend_df(n=230, start=100.0, step=0.2, freq="15min", vol=3000.0)
+    df5m = _make_trend_df(n=230, start=120.0, step=0.02, freq="5min", vol=1000.0, wave_amp=0.8)
+
+    # Latest closed bar breaks cleanly above 20-bar high with volume surge & RSI in [55, 75]
+    pre = df5m.iloc[-22:-2]
+    don_hi = float(pre["high"].max())
+    sig_idx = df5m.index[-2]
+    df5m.loc[sig_idx, "open"] = don_hi - 0.1
+    df5m.loc[sig_idx, "low"] = don_hi - 0.15
+    df5m.loc[sig_idx, "close"] = don_hi + 0.12
+    df5m.loc[sig_idx, "high"] = don_hi + 0.2
+    df5m.loc[sig_idx, "volume"] = 2500.0
+
+    scan = evaluate_symbol_setup(
+        symbol="BNB/USDT:USDT",
+        df_5m=df5m,
+        df_15m=df15m,
+        df_1h=df1h,
+        live_price=don_hi + 0.12,
+        btc_regime=_neutral_btc(),
+        deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
+        settings=settings,
+        drop_live_bar=True,
+    )
+    assert scan.signal is not None
+    assert scan.signal.direction == "LONG"
+    assert scan.signal.setup_type == "MOMENTUM_BREAKOUT"
+
+
+def test_btc_shock_and_funding_veto() -> None:
+    settings = Settings()
+    df1h = _make_trend_df(n=230, start=80.0, step=0.3, freq="1h")
+    df15m = _make_trend_df(n=230, start=100.0, step=0.2, freq="15min")
+    df5m = _make_trend_df(n=230, start=120.0, step=0.15, freq="5min")
+
+    dump_btc = BtcRegime(
+        bias="BEARISH",
+        shock="DUMP",
+        last_close=85000.0,
+        atr_5m=250.0,
+        summary_tr="Düşüş Eğilimli | Sert Düşüş Şoku",
+    )
+    res_btc_veto = evaluate_symbol_setup(
+        symbol="SOL/USDT:USDT",
+        df_5m=df5m,
+        df_15m=df15m,
+        df_1h=df1h,
+        live_price=float(df5m["close"].iloc[-2]),
+        btc_regime=dump_btc,
+        deriv=DerivativesSnapshot(funding_rate=0.0006, spread_pct=0.0002),
+        settings=settings,
+        drop_live_bar=True,
+    )
+    assert res_btc_veto.signal is None
+    assert any("BTC sert düşüş" in r for r in res_btc_veto.rejection_reasons_tr)
+    assert any("Fonlama oranı" in r for r in res_btc_veto.rejection_reasons_tr)
+
+
+def test_risk_planner_rejects_micro_stop_fee_erosion() -> None:
+    settings = Settings(min_sl_pct=0.0040, max_sl_pct=0.035)
+    sig = SetupSignal(
+        symbol="BTC/USDT:USDT",
+        direction="LONG",
+        setup_type="TREND_PULLBACK",
+        setup_name_tr="Güçlü Trend Geri Çekilmesi (5d)",
+        signal_tf="5m",
+        score=75,
+        signal_close=100000.0,
+        live_price=100000.0,
+        atr_5m=50.0,
+        atr_15m=100.0,
+        signal_bar_low=99950.0,
+        signal_bar_high=100050.0,
+        recent_5_low=99950.0,
+        recent_5_high=100050.0,
+        rsi14_5m=52.0,
+        adx14_15m=24.0,
+        vol_ratio_5m=1.5,
+        deriv=DerivativesSnapshot(),
+        btc_regime=_neutral_btc(),
+    )
+    plan, err = build_trade_plan(sig, settings)
+    assert plan is None
+    assert err is not None and "çok dar" in err

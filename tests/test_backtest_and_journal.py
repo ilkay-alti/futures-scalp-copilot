@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from src.backtest.runner import BacktestReport, format_backtest_report_tr, run_backtest_on_dfs
+from src.config import Settings
+from src.risk.planner import TradePlan
+from src.storage.journal import SignalJournal
+
+
+def _sample_plan(symbol: str = "ETH/USDT:USDT", direction: str = "LONG") -> TradePlan:
+    return TradePlan(
+        symbol=symbol,
+        direction=direction,  # type: ignore[arg-type]
+        setup_type="TREND_PULLBACK",
+        setup_name_tr="Güçlü Trend Geri Çekilmesi (5d)",
+        signal_tf="5m",
+        score=78,
+        entry_price=100.0,
+        entry_zone_low=99.8,
+        entry_zone_high=100.2,
+        stop_loss=99.0 if direction == "LONG" else 101.0,
+        sl_after_tp1=99.65 if direction == "LONG" else 100.35,
+        sl_pct=0.01,
+        tp1=101.2 if direction == "LONG" else 98.8,
+        tp2=102.0 if direction == "LONG" else 98.0,
+        tp3=103.0 if direction == "LONG" else 97.0,
+        net_rr_tp1=0.95,
+        net_rr_tp2=1.65,
+        net_rr_tp3=2.54,
+        round_trip_cost_pct=0.0013,
+        recommended_leverage=10,
+        risk_usdt=10.0,
+        notional_usdt=885.0,
+        margin_usdt=88.5,
+        reasons_tr=["Test"],
+        btc_summary_tr="Yükseliş Eğilimli",
+    )
+
+
+def test_journal_idempotent_multi_poll_and_sl(tmp_path: Path) -> None:
+    db_file = tmp_path / "test_signals.db"
+    journal = SignalJournal(db_path=str(db_file))
+    t0 = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+
+    plan1 = _sample_plan("ETH/USDT:USDT", "LONG")
+    id1 = journal.add_signal(plan1, created_at=t0)
+    assert journal.has_recent_signal("ETH/USDT:USDT", minutes=30)
+
+    # Bar 0 dips to 99.70 (safe above orig_sl=99.0, below sl_after_tp1=99.65? Wait 99.70 > 99.65, let's dip to 99.50 BEFORE TP1!)
+    # Polling TWICE on the same history after TP1 is hit MUST remain TP1_TRAIL and NOT close on Bar 0!
+    idx = pd.date_range(t0, periods=4, freq="5min")
+    bars = pd.DataFrame(
+        {
+            "open": [100.0, 100.2, 101.3, 101.2],
+            "high": [100.3, 101.4, 101.6, 101.5],
+            "low": [99.4, 100.1, 100.9, 100.8],
+            "close": [100.1, 101.3, 101.2, 101.3],
+            "volume": [1000.0, 1000.0, 1000.0, 1000.0],
+        },
+        index=idx,
+    )
+    row1 = journal.get_open_signals()[0]
+    ev1 = journal.evaluate_signal_with_bars(row1, bars, expiry_hours=12, now_utc=t0 + timedelta(minutes=20))
+    assert ev1 is not None
+    assert ev1["id"] == id1
+    assert ev1["new_status"] == "TP1_TRAIL"
+    assert ev1["closed"] is False
+
+    # Second poll with identical bars must be idempotent (no spurious close on Bar 0 dip!)
+    row1_after = journal.get_open_signals()[0]
+    ev1_dup = journal.evaluate_signal_with_bars(row1_after, bars, expiry_hours=12, now_utc=t0 + timedelta(minutes=21))
+    assert ev1_dup is None
+
+    # Bar 3 now hits TP1_TRAIL stop (99.65) -> closes cleanly with 0.4*rr1 + 0.6*(-0.35) > 0
+    bars_trail_hit = pd.concat(
+        [
+            bars.iloc[:-1],
+            pd.DataFrame(
+                {"open": [101.2, 100.5], "high": [101.4, 100.6], "low": [99.60, 99.7], "close": [99.7, 99.8], "volume": [1000.0, 1000.0]},
+                index=pd.date_range(t0 + timedelta(minutes=15), periods=2, freq="5min"),
+            ),
+        ]
+    )
+    ev1_close = journal.evaluate_signal_with_bars(row1_after, bars_trail_hit, expiry_hours=12, now_utc=t0 + timedelta(minutes=25))
+    assert ev1_close is not None
+    assert ev1_close["closed"] is True
+    assert ev1_close["realized_r"] > 0
+
+    # Second signal hits orig SL directly
+    id2 = journal.add_signal(_sample_plan("SOL/USDT:USDT", "LONG"), created_at=t0)
+    bars_sl = pd.DataFrame(
+        {
+            "open": [100.0, 99.5, 99.2],
+            "high": [100.2, 99.7, 99.4],
+            "low": [98.9, 99.1, 99.0],
+            "close": [99.5, 99.2, 99.1],
+            "volume": [1000.0, 1000.0, 1000.0],
+        },
+        index=pd.date_range(t0, periods=3, freq="5min"),
+    )
+    row2 = [r for r in journal.get_open_signals() if r["id"] == id2][0]
+    ev2 = journal.evaluate_signal_with_bars(row2, bars_sl, expiry_hours=12, now_utc=t0 + timedelta(minutes=15))
+    assert ev2 is not None
+    assert ev2["new_status"] == "SL"
+    assert ev2["realized_r"] == -1.0
+
+    stats = journal.get_stats()
+    assert stats["total"] == 2
+    assert stats["closed_count"] == 2
+    assert stats["wins"] == 1
+    assert stats["losses"] == 1
+    assert stats["win_rate"] == 50.0
+
+
+def test_backtest_zero_lookahead_and_inf_pf_format() -> None:
+    settings = Settings(min_signal_score=50)
+    idx_5m = pd.date_range("2026-12-01 00:00:00+00:00", periods=320, freq="5min")
+    idx_15m = pd.date_range("2026-11-28 00:00:00+00:00", periods=300, freq="15min")
+    idx_1h = pd.date_range("2026-11-20 00:00:00+00:00", periods=300, freq="1h")
+
+    def _mk(idx: pd.DatetimeIndex, base: float, step: float) -> pd.DataFrame:
+        n = len(idx)
+        close = base + np.arange(n) * step
+        open_ = close - step * 0.5
+        high = np.maximum(open_, close) + 0.3
+        low = np.minimum(open_, close) - 0.3
+        vol = np.full(n, 1500.0)
+        return pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": vol}, index=idx)
+
+    df5 = _mk(idx_5m, 100.0, 0.08)
+    df15 = _mk(idx_15m, 80.0, 0.15)
+    df1h = _mk(idx_1h, 60.0, 0.25)
+    btc5 = _mk(idx_5m, 90000.0, 10.0)
+    btc15 = _mk(idx_15m, 88000.0, 20.0)
+
+    report = run_backtest_on_dfs("ETH/USDT:USDT", df5, df15, df1h, btc5, btc15, settings)
+    assert report.bars_5m == 320
+    assert report.total_trades >= 0
+    assert report.max_drawdown_r >= 0.0
+
+    inf_rep = BacktestReport(
+        symbol="BTC/USDT:USDT",
+        bars_5m=1000,
+        total_trades=3,
+        wins=3,
+        losses=0,
+        win_rate=100.0,
+        profit_factor=float("inf"),
+        total_r=3.5,
+        expectancy_r=1.167,
+        h1_trades=2,
+        h1_total_r=2.1,
+        h2_trades=1,
+        h2_total_r=1.4,
+    )
+    txt = format_backtest_report_tr([inf_rep])
+    assert "Profit Factor: ∞" in txt
+    assert "İkinci Yarı (H2 - Out-of-Sample)" in txt

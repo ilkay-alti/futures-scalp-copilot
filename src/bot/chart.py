@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+from io import BytesIO
+
+import matplotlib
+matplotlib.use("Agg")
+
+import mplfinance as mpf
+import pandas as pd
+
+from src.analysis.indicators import enrich_indicators
+from src.risk.planner import TradePlan
+
+
+def render_signal_chart(df: pd.DataFrame, plan: TradePlan) -> BytesIO:
+    """Renders dark candlestick chart (5m or 15m) with EMA20, VWAP, and labeled Entry/SL/TP levels."""
+    enriched = enrich_indicators(df, drop_live_bar=True)
+    plot_df = enriched.tail(60).copy()
+    if plot_df.empty:
+        plot_df = df.tail(60).copy()
+        plot_df["ema20"] = plot_df["close"]
+        plot_df["vwap"] = plot_df["close"]
+
+    if isinstance(plot_df.index, pd.DatetimeIndex) and plot_df.index.tz is not None:
+        plot_df.index = plot_df.index.tz_convert("UTC").tz_localize(None)
+
+    addplots = [
+        mpf.make_addplot(plot_df["ema20"], color="#38bdf8", width=1.2),
+        mpf.make_addplot(plot_df["vwap"], color="#f59e0b", width=1.2, linestyle="--"),
+    ]
+
+    hlines = dict(
+        hlines=[plan.stop_loss, plan.entry_price, plan.tp1, plan.tp2, plan.tp3],
+        colors=["#ef4444", "#e5e7eb", "#22c55e", "#10b981", "#059669"],
+        linestyle=["-", "--", ":", ":", "-."],
+        linewidths=[1.4, 1.2, 1.1, 1.2, 1.2],
+    )
+
+    style = mpf.make_mpf_style(
+        base_mpf_style="nightclouds",
+        rc={"font.size": 8},
+    )
+
+    direction_tr = "LONG (AL)" if plan.direction == "LONG" else "SHORT (SAT)"
+    tf_tr = "15d" if plan.signal_tf == "15m" else "5d"
+    title = f"{plan.symbol} | {tf_tr} | {direction_tr} | Skor: {plan.score}/100"
+
+    buf = BytesIO()
+    fig, axlist = mpf.plot(
+        plot_df[["open", "high", "low", "close", "volume"]],
+        type="candle",
+        volume=True,
+        style=style,
+        addplot=addplots,
+        hlines=hlines,
+        title=title,
+        ylabel="Fiyat (USDT)",
+        ylabel_lower="Hacim",
+        figsize=(10, 6),
+        returnfig=True,
+    )
+
+    # Annotate price levels on the right edge of the main price axis
+    ax_main = axlist[0]
+    x_pos = len(plot_df) - 1
+    levels = [
+        ("SL", plan.stop_loss, "#ef4444"),
+        ("Giriş", plan.entry_price, "#e5e7eb"),
+        ("TP1", plan.tp1, "#22c55e"),
+        ("TP2", plan.tp2, "#10b981"),
+        ("TP3", plan.tp3, "#059669"),
+    ]
+    for label, price, color in levels:
+        ax_main.text(
+            x_pos + 0.4,
+            price,
+            f" {label}",
+            color=color,
+            fontsize=7.5,
+            fontweight="bold",
+            va="center",
+            ha="left",
+            clip_on=False,
+        )
+
+    fig.savefig(buf, format="png", dpi=140, bbox_inches="tight")
+    import matplotlib.pyplot as plt
+    plt.close(fig)
+    buf.seek(0)
+    return buf

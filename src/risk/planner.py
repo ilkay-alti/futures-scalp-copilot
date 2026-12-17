@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from src.analysis.scorer import Direction, SetupSignal, SetupType, SignalTimeframe
+from src.config import Settings
+
+
+@dataclass
+class TradePlan:
+    symbol: str
+    direction: Direction
+    setup_type: SetupType
+    setup_name_tr: str
+    signal_tf: SignalTimeframe
+    score: int
+    entry_price: float
+    entry_zone_low: float
+    entry_zone_high: float
+    stop_loss: float
+    sl_after_tp1: float
+    sl_pct: float
+    tp1: float
+    tp2: float
+    tp3: float
+    net_rr_tp1: float
+    net_rr_tp2: float
+    net_rr_tp3: float
+    round_trip_cost_pct: float
+    recommended_leverage: int
+    risk_usdt: float
+    notional_usdt: float
+    margin_usdt: float
+    reasons_tr: list[str] = field(default_factory=list)
+    btc_summary_tr: str = ""
+    funding_rate: float = 0.0
+    oi_delta_15m_pct: float | None = None
+    orderbook_imbalance: float | None = None
+
+
+def build_trade_plan(signal: SetupSignal, settings: Settings) -> tuple[TradePlan | None, str | None]:
+    """Calculates volatility-calibrated ATR SL, TP1-TP3, -0.35R trail after TP1, and safe leverage."""
+    entry = signal.live_price if signal.live_price > 0 else signal.signal_close
+    sig_atr = signal.atr_15m if signal.signal_tf == "15m" else signal.atr_5m
+    if entry <= 0 or sig_atr <= 0:
+        return None, "Geçersiz giriş fiyatı veya ATR"
+
+    if signal.setup_type == "EXTREME_REVERSAL":
+        sl_dist = 1.8 * signal.atr_15m
+        tp1_m, tp2_m, tp3_m = 1.0, 1.5, 2.2
+    else:
+        sl_dist = 2.0 * signal.atr_5m
+        tp1_m, tp2_m, tp3_m = 1.2, 2.0, 3.0
+
+    zone_pad = 0.15 * sig_atr
+    entry_zone_low = max(1e-9, entry - zone_pad)
+    entry_zone_high = entry + zone_pad
+
+    if signal.direction == "LONG":
+        stop_loss = entry - sl_dist
+        sl_after_tp1 = entry - 0.35 * sl_dist
+        tp1 = entry + tp1_m * sl_dist
+        tp2 = entry + tp2_m * sl_dist
+        tp3 = entry + tp3_m * sl_dist
+    else:
+        stop_loss = entry + sl_dist
+        sl_after_tp1 = entry + 0.35 * sl_dist
+        tp1 = max(1e-9, entry - tp1_m * sl_dist)
+        tp2 = max(1e-9, entry - tp2_m * sl_dist)
+        tp3 = max(1e-9, entry - tp3_m * sl_dist)
+
+    sl_pct = sl_dist / entry
+    if sl_pct < settings.min_sl_pct:
+        return (
+            None,
+            f"Stop mesafesi çok dar (%{sl_pct * 100:.2f} < %{settings.min_sl_pct * 100:.2f}); komisyon/fitil riski yüksek",
+        )
+    if sl_pct > settings.max_sl_pct:
+        return (
+            None,
+            f"Stop mesafesi çok geniş (%{sl_pct * 100:.2f} > %{settings.max_sl_pct * 100:.2f}); scalp limitini aşıyor",
+        )
+
+    round_trip_cost_pct = 2.0 * settings.taker_fee_pct + settings.slippage_pct
+    if round_trip_cost_pct / sl_pct > settings.max_fee_to_sl_ratio:
+        return (
+            None,
+            f"Komisyon + kayma maliyeti stop mesafesinin %{settings.max_fee_to_sl_ratio * 100:.0f}'unu aşıyor",
+        )
+
+    denom = sl_pct + round_trip_cost_pct
+    tp1_pct = abs(tp1 - entry) / entry
+    tp2_pct = abs(tp2 - entry) / entry
+    tp3_pct = abs(tp3 - entry) / entry
+
+    net_rr_tp1 = (tp1_pct - round_trip_cost_pct) / denom
+    net_rr_tp2 = (tp2_pct - round_trip_cost_pct) / denom
+    net_rr_tp3 = (tp3_pct - round_trip_cost_pct) / denom
+
+    if net_rr_tp2 < settings.min_net_rr_tp2:
+        return None, f"Net R:R (TP2) yetersiz ({net_rr_tp2:.2f} < {settings.min_net_rr_tp2:.2f})"
+
+    # Safe isolated leverage keeps liquidation > 2.2x stop distance away
+    recommended_leverage = max(1, min(settings.max_leverage, int(1.0 / (sl_pct * 2.2))))
+
+    equity = max(1.0, settings.account_equity_usdt)
+    risk_usdt = equity * (settings.risk_per_trade_pct / 100.0)
+    notional_usdt = risk_usdt / denom
+    margin_usdt = notional_usdt / recommended_leverage
+
+    reasons = list(signal.reasons_tr)
+    max_margin = equity * 0.50
+    if margin_usdt > max_margin:
+        margin_usdt = max_margin
+        notional_usdt = margin_usdt * recommended_leverage
+        risk_usdt = notional_usdt * denom
+        reasons.append("Teminat %50 sınırına göre pozisyon ölçeklendi")
+
+    return (
+        TradePlan(
+            symbol=signal.symbol,
+            direction=signal.direction,
+            setup_type=signal.setup_type,
+            setup_name_tr=signal.setup_name_tr,
+            signal_tf=signal.signal_tf,
+            score=signal.score,
+            entry_price=entry,
+            entry_zone_low=entry_zone_low,
+            entry_zone_high=entry_zone_high,
+            stop_loss=stop_loss,
+            sl_after_tp1=sl_after_tp1,
+            sl_pct=sl_pct,
+            tp1=tp1,
+            tp2=tp2,
+            tp3=tp3,
+            net_rr_tp1=net_rr_tp1,
+            net_rr_tp2=net_rr_tp2,
+            net_rr_tp3=net_rr_tp3,
+            round_trip_cost_pct=round_trip_cost_pct,
+            recommended_leverage=recommended_leverage,
+            risk_usdt=risk_usdt,
+            notional_usdt=notional_usdt,
+            margin_usdt=margin_usdt,
+            reasons_tr=reasons,
+            btc_summary_tr=signal.btc_regime.summary_tr,
+            funding_rate=signal.deriv.funding_rate,
+            oi_delta_15m_pct=signal.deriv.oi_delta_15m_pct,
+            orderbook_imbalance=signal.deriv.orderbook_imbalance,
+        ),
+        None,
+    )

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crypto-market-analist"
+version = "0.1.0"
+description = "Binance USDT-M Futures leveraged scalp scanner, risk planner, backtester and Turkish Telegram bot"
+requires-python = ">=3.11"
+dependencies = [
+    "ccxt",
+    "python-telegram-bot",
+    "pydantic-settings",
+    "mplfinance",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

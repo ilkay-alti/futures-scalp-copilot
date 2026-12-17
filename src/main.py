@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+
+from src.analysis.scanner import scan_single_symbol, scan_universe
+from src.backtest.runner import format_backtest_report_tr, run_backtest
+from src.bot.telegram_app import ScalpTelegramBot, format_signal_card_plain_tr
+from src.config import get_settings
+from src.exchange.binance_client import BinanceFuturesClient
+
+
+async def _run_scan_once(symbol: str | None) -> int:
+    settings = get_settings()
+    client = BinanceFuturesClient(cache_ttl_sec=settings.ohlcv_cache_ttl_sec)
+    try:
+        if symbol:
+            res = await scan_single_symbol(client, symbol, settings)
+            if res.btc_regime:
+                print(f"BTC Durumu: {res.btc_regime.summary_tr}")
+            if res.plan is None:
+                print(f"\n{res.symbol or symbol.upper()} için aktif kurulum bulunamadı:")
+                for reason in res.diagnostics_tr:
+                    print(f"  - {reason}")
+                return 0
+            print("\n" + format_signal_card_plain_tr(res.plan, client.format_price))
+            return 0
+
+        out = await scan_universe(client, settings)
+        print(f"Tarama Tamamlandı | Taranan Parite: {out.scanned_count}")
+        print(f"BTC Durumu: {out.btc_regime.summary_tr}")
+        if not out.plans:
+            print("\nAktif yüksek olasılıklı scalp kurulumu bulunamadı.")
+            if out.near_misses_tr:
+                print("Eşiğe Yaklaşanlar:")
+                for item in out.near_misses_tr:
+                    print(f"  - {item}")
+            return 0
+
+        print(f"\nBulunan Kurulumlar ({len(out.plans)}):")
+        for plan in out.plans[:5]:
+            print("\n" + format_signal_card_plain_tr(plan, client.format_price))
+        return 0
+    finally:
+        await client.close()
+
+
+async def _run_backtest(symbols_csv: str, bars: int, setup_filter: str) -> int:
+    settings = get_settings()
+    client = BinanceFuturesClient(cache_ttl_sec=settings.ohlcv_cache_ttl_sec)
+    symbols = [s.strip() for s in symbols_csv.split(",") if s.strip()]
+    try:
+        reports = await run_backtest(client, symbols, bars_5m=bars, settings=settings, setup_filter=setup_filter)
+        print(format_backtest_report_tr(reports))
+        return 0
+    finally:
+        await client.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Binance USDT-M Kaldıraçlı Scalp Analiz ve Telegram Botu"
+    )
+    parser.add_argument("--scan-once", action="store_true", help="Canlı piyasa taramasını bir kez çalıştırır")
+    parser.add_argument("--symbol", type=str, default=None, help="--scan-once için tek sembol (örn. BTC)")
+    parser.add_argument("--backtest", action="store_true", help="Geçmiş veride zero-lookahead backtest çalıştırır")
+    parser.add_argument("--symbols", type=str, default="BTC,ETH,SOL", help="Backtest sembolleri (virgüllü)")
+    parser.add_argument("--bars", type=int, default=800, help="Backtest için 5m bar sayısı")
+    parser.add_argument(
+        "--setup",
+        type=str,
+        default="all",
+        choices=["all", "A", "B", "C"],
+        help="Backtest kurulum filtresi: all, A (Trend Geri Çekilmesi), B (Aşırı Uzama), C (Kırılım)",
+    )
+    args = parser.parse_args()
+
+    if args.scan_once:
+        return asyncio.run(_run_scan_once(args.symbol))
+
+    if args.backtest:
+        return asyncio.run(_run_backtest(args.symbols, args.bars, args.setup))
+
+    settings = get_settings()
+    if not settings.telegram_bot_token.strip():
+        print(
+            "HATA: TELEGRAM_BOT_TOKEN ayarlı değil. Lütfen .env.example dosyasını .env olarak kopyalayıp token ekleyin.\n"
+            "Bot olmadan test etmek için: python3 -m src.main --scan-once",
+            file=sys.stderr,
+        )
+        return 1
+
+    bot = ScalpTelegramBot(settings)
+    app = bot.build_application()
+    print("Telegram Scalp Analiz Botu başlatılıyor...")
+    app.run_polling(drop_pending_updates=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
