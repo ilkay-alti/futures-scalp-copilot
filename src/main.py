@@ -46,13 +46,30 @@ async def _run_scan_once(symbol: str | None) -> int:
         await client.close()
 
 
-async def _run_backtest(symbols_csv: str, bars: int, setup_filter: str) -> int:
+async def _run_backtest(
+    symbols_csv: str,
+    bars: int,
+    setup_filter: str,
+    equity: float | None,
+    risk_pct: float | None,
+    max_open: int | None,
+) -> int:
     settings = get_settings()
+    updates: dict[str, float | int] = {}
+    if equity is not None:
+        updates["account_equity_usdt"] = equity
+    if risk_pct is not None:
+        updates["risk_per_trade_pct"] = risk_pct
+    if max_open is not None:
+        updates["max_open_positions"] = max_open
+    if updates:
+        settings = settings.model_copy(update=updates)
+
     client = BinanceFuturesClient(cache_ttl_sec=settings.ohlcv_cache_ttl_sec)
     symbols = [s.strip() for s in symbols_csv.split(",") if s.strip()]
     try:
         reports = await run_backtest(client, symbols, bars_5m=bars, settings=settings, setup_filter=setup_filter)
-        print(format_backtest_report_tr(reports))
+        print(format_backtest_report_tr(reports, settings=settings))
         return 0
     finally:
         await client.close()
@@ -74,13 +91,16 @@ def main() -> int:
         choices=["all", "A", "B", "C"],
         help="Backtest kurulum filtresi: all, A (Trend Geri Çekilmesi), B (Aşırı Uzama), C (Kırılım)",
     )
+    parser.add_argument("--equity", type=float, default=None, help="Backtest başlangıç kasası (USDT)")
+    parser.add_argument("--risk", type=float, default=None, help="Backtest işlem başı risk yüzdesi")
+    parser.add_argument("--max-open", type=int, default=None, help="Aynı anda açık maksimum pozisyon")
     args = parser.parse_args()
 
     if args.scan_once:
         return asyncio.run(_run_scan_once(args.symbol))
 
     if args.backtest:
-        return asyncio.run(_run_backtest(args.symbols, args.bars, args.setup))
+        return asyncio.run(_run_backtest(args.symbols, args.bars, args.setup, args.equity, args.risk, args.max_open))
 
     settings = get_settings()
     if not settings.telegram_bot_token.strip():

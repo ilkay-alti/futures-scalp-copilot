@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     max_fee_to_sl_ratio: float = 0.30
     max_spread_pct: float = 0.0005
     min_adx_15m: float = 20.0
-    min_signal_score: int = 60
+    min_signal_score: int = 72
     signal_expiry_hours: int = 12
 
     db_path: str = "data/signals.db"
@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     auto_scan_cooldown_min: int = 30
     auto_scan_max_alerts_per_cycle: int = 3
     max_open_positions: int = 3
+    max_same_direction_positions: int = 2
     daily_loss_limit_r: float = 3.0
 
     @property

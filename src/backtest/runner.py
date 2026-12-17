@@ -81,6 +81,7 @@ def run_backtest_on_dfs(
     btc_15m: pd.DataFrame,
     settings: Settings,
     setup_filter: str = "all",
+    min_notional: float = 5.0,
 ) -> BacktestReport:
     """Runs fast zero-lookahead historical replay on preloaded 5m/15m/1h DataFrames."""
     e5 = enrich_indicators(df_5m, drop_live_bar=False)
@@ -169,11 +170,12 @@ def run_backtest_on_dfs(
         if target_setup and scan.signal.setup_type != target_setup:
             continue
 
-        plan, _ = build_trade_plan(scan.signal, settings)
+        plan, _ = build_trade_plan(scan.signal, settings, min_notional=min_notional)
         if plan is None:
             continue
 
-        # Simulate forward execution bar-by-bar (40%/40%/20% scaling, -0.35R trail after TP1, BE after TP2)
+        # Simulate forward execution bar-by-bar with adaptive TP weights & conservative SL-first tie-break
+        w1, w2, w3 = plan.tp_weights
         be_sl = (
             plan.entry_price * (1.0 + plan.round_trip_cost_pct)
             if plan.direction == "LONG"
@@ -193,9 +195,9 @@ def run_backtest_on_dfs(
                     status = "SL"
                     realized_r = -1.0
                 elif status == "TP1_TRAIL":
-                    realized_r = round(0.4 * plan.net_rr_tp1 + 0.6 * (-0.35), 4)
+                    realized_r = round(w1 * plan.net_rr_tp1 + (1.0 - w1) * (-0.35), 4)
                 elif status == "TP2_BE":
-                    realized_r = round(0.4 * plan.net_rr_tp1 + 0.4 * plan.net_rr_tp2, 4)
+                    realized_r = round(w1 * plan.net_rr_tp1 + w2 * plan.net_rr_tp2, 4)
                 exit_idx = j
                 break
 
@@ -203,23 +205,39 @@ def run_backtest_on_dfs(
             tp2_hit = (high >= plan.tp2) if plan.direction == "LONG" else (low <= plan.tp2)
             tp3_hit = (high >= plan.tp3) if plan.direction == "LONG" else (low <= plan.tp3)
 
-            if status == "OPEN" and tp1_hit:
+            if status == "OPEN" and w1 > 0 and tp1_hit:
                 status = "TP1_TRAIL"
-                realized_r = round(0.4 * plan.net_rr_tp1, 4)
+                realized_r = round(w1 * plan.net_rr_tp1, 4)
                 active_sl = plan.sl_after_tp1
-            if status == "TP1_TRAIL" and tp2_hit:
+            if (status == "TP1_TRAIL" or (status == "OPEN" and w1 == 0)) and w2 > 0 and tp2_hit:
                 status = "TP2_BE"
-                realized_r = round(0.4 * plan.net_rr_tp1 + 0.4 * plan.net_rr_tp2, 4)
+                realized_r = round(w1 * plan.net_rr_tp1 + w2 * plan.net_rr_tp2, 4)
+                if w3 <= 0:
+                    exit_idx = j
+                    break
                 active_sl = be_sl
-            if status == "TP2_BE" and tp3_hit:
+            if status == "TP2_BE" and w3 > 0 and tp3_hit:
                 status = "TP3"
-                realized_r = round(0.4 * plan.net_rr_tp1 + 0.4 * plan.net_rr_tp2 + 0.2 * plan.net_rr_tp3, 4)
+                realized_r = round(w1 * plan.net_rr_tp1 + w2 * plan.net_rr_tp2 + w3 * plan.net_rr_tp3, 4)
                 exit_idx = j
                 break
         else:
+            last_close = float(cl5[exit_idx])
+            move_pct = (
+                (last_close - plan.entry_price) / plan.entry_price
+                if plan.direction == "LONG"
+                else (plan.entry_price - last_close) / plan.entry_price
+            )
+            denom = plan.sl_pct + plan.round_trip_cost_pct
+            leg_r = (move_pct - plan.round_trip_cost_pct) / denom if denom > 0 else 0.0
             if status == "OPEN":
                 status = "EXPIRED"
-                realized_r = 0.0
+                rem_w = 1.0
+            elif status == "TP1_TRAIL":
+                rem_w = 1.0 - w1
+            else:
+                rem_w = w3
+            realized_r = round(realized_r + rem_w * leg_r, 4)
 
         trades.append(
             BacktestTrade(
@@ -306,6 +324,70 @@ def _summarize_report(symbol: str, bars_5m: int, trades: list[BacktestTrade]) ->
     )
 
 
+def simulate_portfolio_equity(
+    reports: list[BacktestReport],
+    initial_equity: float,
+    risk_pct: float,
+    max_open: int = 3,
+    max_same_dir: int = 2,
+) -> dict[str, Any]:
+    """Chronologically simulates compounding USDT portfolio enforcing open/correlation caps."""
+    all_trades = [t for r in reports for t in r.trades]
+    all_trades.sort(key=lambda t: t.entry_time)
+
+    equity = initial_equity
+    peak = initial_equity
+    max_dd_usdt = 0.0
+    max_dd_pct = 0.0
+    active: list[BacktestTrade] = []
+    taken: list[BacktestTrade] = []
+    skipped_corr = 0
+
+    for t in all_trades:
+        active = [a for a in active if a.exit_time > t.entry_time]
+        same_dir = sum(1 for a in active if a.direction == t.direction)
+        if len(active) >= max_open or same_dir >= max_same_dir:
+            skipped_corr += 1
+            continue
+        active.append(t)
+        taken.append(t)
+
+        risk_usd = equity * (risk_pct / 100.0)
+        equity += risk_usd * t.realized_r
+        if equity > peak:
+            peak = equity
+        dd_usd = peak - equity
+        dd_pct = (dd_usd / peak * 100.0) if peak > 0 else 0.0
+        max_dd_usdt = max(max_dd_usdt, dd_usd)
+        max_dd_pct = max(max_dd_pct, dd_pct)
+
+    wins = sum(1 for t in taken if t.realized_r > 0)
+    gross_pos = sum(t.realized_r for t in taken if t.realized_r > 0)
+    gross_neg = abs(sum(t.realized_r for t in taken if t.realized_r < 0))
+    if gross_neg > 0:
+        pf = gross_pos / gross_neg
+    elif gross_pos > 0:
+        pf = float("inf")
+    else:
+        pf = 0.0
+
+    net_pnl = equity - initial_equity
+    return_pct = (net_pnl / initial_equity * 100.0) if initial_equity > 0 else 0.0
+    return {
+        "initial_equity": initial_equity,
+        "final_equity": equity,
+        "net_pnl_usdt": net_pnl,
+        "return_pct": return_pct,
+        "taken_trades": len(taken),
+        "skipped_corr": skipped_corr,
+        "win_rate": (wins / len(taken) * 100.0) if taken else 0.0,
+        "profit_factor": pf,
+        "total_r": sum(t.realized_r for t in taken),
+        "max_drawdown_pct": max_dd_pct,
+        "max_drawdown_usdt": max_dd_usdt,
+    }
+
+
 async def run_backtest(
     client: Any,
     symbols: list[str],
@@ -328,6 +410,7 @@ async def run_backtest(
         sym = client.resolve_symbol(raw_sym)
         if not sym:
             continue
+        last_price = float(btc_5m["close"].iloc[-1]) if sym == "BTC/USDT:USDT" and not btc_5m.empty else 0.0
         if sym == "BTC/USDT:USDT":
             df5, df15 = btc_5m, btc_15m
             df1h = await client.fetch_ohlcv_paginated(sym, "1h", bars_1h)
@@ -337,8 +420,21 @@ async def run_backtest(
                 client.fetch_ohlcv_paginated(sym, "15m", bars_15m),
                 client.fetch_ohlcv_paginated(sym, "1h", bars_1h),
             )
+            if not df5.empty:
+                last_price = float(df5["close"].iloc[-1])
+        min_notional = client.get_min_notional(sym, last_price)
         reports.append(
-            run_backtest_on_dfs(sym, df5, df15, df1h, btc_5m, btc_15m, settings, setup_filter=setup_filter)
+            run_backtest_on_dfs(
+                sym,
+                df5,
+                df15,
+                df1h,
+                btc_5m,
+                btc_15m,
+                settings,
+                setup_filter=setup_filter,
+                min_notional=min_notional,
+            )
         )
 
     return reports
@@ -348,7 +444,10 @@ def _fmt_pf(pf: float) -> str:
     return "∞" if np.isinf(pf) else f"{pf:.2f}"
 
 
-def format_backtest_report_tr(reports: list[BacktestReport]) -> str:
+def format_backtest_report_tr(
+    reports: list[BacktestReport],
+    settings: Settings | None = None,
+) -> str:
     if not reports:
         return "Geçerli sembol bulunamadığı için backtest çalıştırılamadı."
 
@@ -383,4 +482,22 @@ def format_backtest_report_tr(reports: list[BacktestReport]) -> str:
             wr = (stat["wins"] / stat["total"] * 100.0) if stat["total"] else 0.0
             name_tr = SETUP_NAMES_TR.get(st, st)  # type: ignore[arg-type]
             lines.append(f"    - {name_tr}: {stat['total']} işlem | %{wr:.1f} başarı | {stat['total_r']:+.2f}R")
+
+    if settings is not None:
+        sim = simulate_portfolio_equity(
+            reports,
+            initial_equity=settings.account_equity_usdt,
+            risk_pct=settings.risk_per_trade_pct,
+            max_open=settings.max_open_positions,
+            max_same_dir=settings.max_same_direction_positions,
+        )
+        lines.append(
+            f"\n--- GERÇEK KASA SİMÜLASYONU (${sim['initial_equity']:,.2f} | İşlem Riski %{settings.risk_per_trade_pct:.2f} | "
+            f"Maks Açık: {settings.max_open_positions} | Aynı Yön Maks: {settings.max_same_direction_positions}) ---"
+            f"\n  Açılan İşlem: {sim['taken_trades']} (Korelasyon/Limit Elendi: {sim['skipped_corr']}) | Kazanma Oranı: %{sim['win_rate']:.1f}"
+            f"\n  Profit Factor: {_fmt_pf(sim['profit_factor'])} | Net R: {sim['total_r']:+.2f}R"
+            f"\n  Bitiş Kasası: ${sim['final_equity']:,.2f} ({sim['net_pnl_usdt']:+,.2f}$ / %{sim['return_pct']:+.2f}) | "
+            f"Maks Düşüş: -{sim['max_drawdown_usdt']:,.2f}$ (-%{sim['max_drawdown_pct']:.2f})"
+        )
+
     return "\n".join(lines)

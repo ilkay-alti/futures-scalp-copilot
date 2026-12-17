@@ -32,6 +32,9 @@ class TradePlan:
     notional_usdt: float
     margin_usdt: float
     quantity_coin: float = 0.0
+    min_notional: float = 5.0
+    tp_weights: tuple[float, float, float] = (0.4, 0.4, 0.2)
+    tp_split_label_tr: str = "%40 / %40 / %20"
     reasons_tr: list[str] = field(default_factory=list)
     btc_summary_tr: str = ""
     funding_rate: float = 0.0
@@ -39,7 +42,11 @@ class TradePlan:
     orderbook_imbalance: float | None = None
 
 
-def build_trade_plan(signal: SetupSignal, settings: Settings) -> tuple[TradePlan | None, str | None]:
+def build_trade_plan(
+    signal: SetupSignal,
+    settings: Settings,
+    min_notional: float = 5.0,
+) -> tuple[TradePlan | None, str | None]:
     """Calculates volatility-calibrated ATR SL, TP1-TP3, -0.35R trail after TP1, and safe leverage."""
     entry = signal.live_price if signal.live_price > 0 else signal.signal_close
     sig_atr = signal.atr_15m if signal.signal_tf == "15m" else signal.atr_5m
@@ -117,6 +124,24 @@ def build_trade_plan(signal: SetupSignal, settings: Settings) -> tuple[TradePlan
         risk_usdt = notional_usdt * denom
         reasons.append("Teminat %50 sınırına göre pozisyon ölçeklendi")
 
+    if notional_usdt < min_notional:
+        return (
+            None,
+            f"Pozisyon tutarı (${notional_usdt:.1f}) borsa minimum emir sınırının (${min_notional:.1f}) altında",
+        )
+
+    if notional_usdt * 0.20 >= min_notional:
+        tp_weights = (0.4, 0.4, 0.2)
+        tp_split_label_tr = "%40 / %40 / %20"
+    elif notional_usdt * 0.50 >= min_notional:
+        tp_weights = (0.5, 0.5, 0.0)
+        tp_split_label_tr = "%50 TP1 / %50 TP2 (Küçük kasa uyumlu)"
+        reasons.append("TP3 parçası borsa min. emir sınırı altında kaldığı için %50/%50 TP1-TP2 planlandı")
+    else:
+        tp_weights = (0.0, 1.0, 0.0)
+        tp_split_label_tr = "%100 TP2 Tek Hedef (Küçük kasa uyumlu)"
+        reasons.append("Parçalı TP'ler min. emir sınırı altında kaldığı için %100 TP2 tek hedef planlandı")
+
     quantity_coin = notional_usdt / entry
 
     return (
@@ -145,6 +170,9 @@ def build_trade_plan(signal: SetupSignal, settings: Settings) -> tuple[TradePlan
             notional_usdt=notional_usdt,
             margin_usdt=margin_usdt,
             quantity_coin=quantity_coin,
+            min_notional=min_notional,
+            tp_weights=tp_weights,
+            tp_split_label_tr=tp_split_label_tr,
             reasons_tr=reasons,
             btc_summary_tr=signal.btc_regime.summary_tr,
             funding_rate=signal.deriv.funding_rate,

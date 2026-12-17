@@ -6,7 +6,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.backtest.runner import BacktestReport, format_backtest_report_tr, run_backtest_on_dfs
+from src.backtest.runner import (
+    BacktestReport,
+    BacktestTrade,
+    format_backtest_report_tr,
+    run_backtest_on_dfs,
+    simulate_portfolio_equity,
+)
 from src.config import Settings
 from src.risk.planner import TradePlan
 from src.storage.journal import SignalJournal
@@ -212,3 +218,19 @@ def test_backtest_zero_lookahead_and_inf_pf_format() -> None:
     txt = format_backtest_report_tr([inf_rep])
     assert "Profit Factor: ∞" in txt
     assert "İkinci Yarı (H2 - Out-of-Sample)" in txt
+
+
+def test_simulate_portfolio_equity_correlation_cap() -> None:
+    t0 = pd.Timestamp("2026-12-16 10:00:00+00:00")
+    t1 = pd.Timestamp("2026-12-16 10:30:00+00:00")
+    # 3 overlapping LONG trades; max_same_dir=2 should skip the 3rd
+    trades = [
+        BacktestTrade("ETH/USDT:USDT", t0, t1, "LONG", "MOMENTUM_BREAKOUT", 80, 2000, 1980, 2024, 2040, 2060, "TP3", 1.5, True),
+        BacktestTrade("SOL/USDT:USDT", t0, t1, "LONG", "MOMENTUM_BREAKOUT", 80, 100, 99, 101.2, 102, 103, "TP3", 1.5, True),
+        BacktestTrade("DOGE/USDT:USDT", t0, t1, "LONG", "MOMENTUM_BREAKOUT", 80, 0.2, 0.198, 0.202, 0.204, 0.206, "SL", -1.0, True),
+    ]
+    rep = BacktestReport(symbol="MULTI", bars_5m=300, trades=trades)
+    sim = simulate_portfolio_equity([rep], initial_equity=100.0, risk_pct=2.0, max_open=3, max_same_dir=2)
+    assert sim["taken_trades"] == 2
+    assert sim["skipped_corr"] == 1
+    assert sim["final_equity"] > 100.0

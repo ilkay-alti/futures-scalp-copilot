@@ -403,6 +403,17 @@ def evaluate_symbol_setup(
             rejections.append(f"{dir_lit}: Trend Geri Çekilmesi, Aşırı Uzama Dönüşü veya Kırılım koşulları oluşmadı")
             continue
 
+        # Veto counter-BTC trend setups on altcoins when BTC 15m bias is strongly opposite
+        if not is_btc and (
+            (dir_lit == "LONG" and btc_regime.bias == "BEARISH")
+            or (dir_lit == "SHORT" and btc_regime.bias == "BULLISH")
+        ):
+            non_trend = [m for m in matched if m[0] == "EXTREME_REVERSAL"]
+            if not non_trend:
+                rejections.append(f"{dir_lit}: BTC 15d eğilimi ters yönde (Trend kurulumu engellendi)")
+                continue
+            matched = non_trend
+
         matched.sort(key=lambda x: x[2], reverse=True)
         setup_type, sig_tf, base_pts, setup_reasons = matched[0]
         sig_row = row15 if sig_tf == "15m" else row5

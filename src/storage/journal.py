@@ -77,6 +77,7 @@ class SignalJournal:
             "setup_name_tr": plan.setup_name_tr,
             "sl_after_tp1": plan.sl_after_tp1,
             "signal_tf": plan.signal_tf,
+            "tp_weights": list(plan.tp_weights),
         }
         with self._connect() as conn:
             cur = conn.execute(
@@ -147,6 +148,8 @@ class SignalJournal:
         rr2 = float(meta.get("net_rr_tp2", 1.8))
         rr3 = float(meta.get("net_rr_tp3", 2.8))
         cost_pct = float(meta.get("round_trip_cost_pct", 0.0013))
+        raw_w = meta.get("tp_weights", [0.4, 0.4, 0.2])
+        w1, w2, w3 = float(raw_w[0]), float(raw_w[1]), float(raw_w[2])
 
         entry = float(row["entry"])
         orig_sl = float(row["sl"])
@@ -157,6 +160,7 @@ class SignalJournal:
         direction = row["direction"]
 
         sl_dist = abs(entry - orig_sl)
+        sl_pct = sl_dist / entry if entry > 0 else 0.01
         default_trail = (entry - 0.35 * sl_dist) if direction == "LONG" else (entry + 0.35 * sl_dist)
         sl_after_tp1 = float(meta.get("sl_after_tp1", default_trail))
         be_sl = entry * (1.0 + cost_pct) if direction == "LONG" else entry * (1.0 - cost_pct)
@@ -181,9 +185,9 @@ class SignalJournal:
                     sim_status = "SL"
                     sim_r = -1.0
                 elif sim_status == "TP1_TRAIL":
-                    sim_r = round(0.4 * rr1 + 0.6 * (-0.35), 4)
+                    sim_r = round(w1 * rr1 + (1.0 - w1) * (-0.35), 4)
                 elif sim_status == "TP2_BE":
-                    sim_r = round(0.4 * rr1 + 0.4 * rr2, 4)
+                    sim_r = round(w1 * rr1 + w2 * rr2, 4)
                 sim_closed = True
                 break
 
@@ -191,22 +195,38 @@ class SignalJournal:
             tp2_hit = (high >= tp2) if direction == "LONG" else (low <= tp2)
             tp3_hit = (high >= tp3) if direction == "LONG" else (low <= tp3)
 
-            if sim_status == "OPEN" and tp1_hit:
+            if sim_status == "OPEN" and w1 > 0 and tp1_hit:
                 sim_status = "TP1_TRAIL"
-                sim_r = round(0.4 * rr1, 4)
+                sim_r = round(w1 * rr1, 4)
                 active_sl = sl_after_tp1
-            if sim_status == "TP1_TRAIL" and tp2_hit:
+            if (sim_status == "TP1_TRAIL" or (sim_status == "OPEN" and w1 == 0)) and w2 > 0 and tp2_hit:
                 sim_status = "TP2_BE"
-                sim_r = round(0.4 * rr1 + 0.4 * rr2, 4)
+                sim_r = round(w1 * rr1 + w2 * rr2, 4)
+                if w3 <= 0:
+                    sim_closed = True
+                    break
                 active_sl = be_sl
-            if sim_status == "TP2_BE" and tp3_hit:
+            if sim_status == "TP2_BE" and w3 > 0 and tp3_hit:
                 sim_status = "TP3"
-                sim_r = round(0.4 * rr1 + 0.4 * rr2 + 0.2 * rr3, 4)
+                sim_r = round(w1 * rr1 + w2 * rr2 + w3 * rr3, 4)
                 sim_closed = True
                 break
 
         if not sim_closed and now - created_at >= timedelta(hours=expiry_hours):
-            if sim_status == "OPEN":
+            if not relevant.empty and entry > 0:
+                last_close = float(relevant["close"].iloc[-1])
+                move_pct = (last_close - entry) / entry if direction == "LONG" else (entry - last_close) / entry
+                denom = sl_pct + cost_pct
+                leg_r = (move_pct - cost_pct) / denom if denom > 0 else 0.0
+                if sim_status == "OPEN":
+                    rem_w = 1.0
+                    sim_status = "EXPIRED"
+                elif sim_status == "TP1_TRAIL":
+                    rem_w = 1.0 - w1
+                else:
+                    rem_w = w3
+                sim_r = round(sim_r + rem_w * leg_r, 4)
+            elif sim_status == "OPEN":
                 sim_status = "EXPIRED"
                 sim_r = 0.0
             sim_closed = True

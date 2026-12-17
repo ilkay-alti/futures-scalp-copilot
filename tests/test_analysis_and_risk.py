@@ -254,3 +254,86 @@ def test_risk_planner_rejects_micro_stop_fee_erosion() -> None:
     plan, err = build_trade_plan(sig, settings)
     assert plan is None
     assert err is not None and "çok dar" in err
+
+
+def test_small_account_min_notional_and_adaptive_tp_split() -> None:
+    sig = SetupSignal(
+        symbol="ETH/USDT:USDT",
+        direction="LONG",
+        setup_type="TREND_PULLBACK",
+        setup_name_tr="Güçlü Trend Geri Çekilmesi (5d)",
+        signal_tf="5m",
+        score=80,
+        signal_close=2000.0,
+        live_price=2000.0,
+        atr_5m=8.0,  # sl_dist = 16.0 -> sl_pct = 0.8%
+        atr_15m=16.0,
+        signal_bar_low=1992.0,
+        signal_bar_high=2004.0,
+        recent_5_low=1990.0,
+        recent_5_high=2005.0,
+        rsi14_5m=52.0,
+        adx14_15m=24.0,
+        vol_ratio_5m=1.5,
+        deriv=DerivativesSnapshot(),
+        btc_regime=_neutral_btc(),
+    )
+    # $100 equity, 1% risk = $1 -> notional ~ $107 -> min_notional=50 -> 2-way 50/50 split!
+    s_100_1pct = Settings(account_equity_usdt=100.0, risk_per_trade_pct=1.0)
+    plan_2way, err2 = build_trade_plan(sig, s_100_1pct, min_notional=50.0)
+    assert err2 is None and plan_2way is not None
+    assert plan_2way.tp_weights == (0.5, 0.5, 0.0)
+
+    # $100 equity, 1% risk with wide stop (sl_dist=20 -> notional ~$88) on min_notional=50 -> 1-way 100% TP2!
+    sig_wide = SetupSignal(**{**sig.__dict__, "atr_5m": 12.0})
+    plan_1way, err1 = build_trade_plan(sig_wide, s_100_1pct, min_notional=50.0)
+    assert err1 is None and plan_1way is not None
+    assert plan_1way.tp_weights == (0.0, 1.0, 0.0)
+
+    # Too small notional (< min_notional=120) must be rejected cleanly
+    plan_rej, err_rej = build_trade_plan(sig_wide, s_100_1pct, min_notional=120.0)
+    assert plan_rej is None
+    assert err_rej is not None and "minimum emir sınırının" in err_rej
+
+
+def test_counter_btc_trend_veto_on_altcoins() -> None:
+    settings = Settings(min_signal_score=55, min_net_rr_tp2=1.25)
+    df1h = _make_trend_df(n=230, start=80.0, step=0.35, freq="1h", vol=5000.0)
+    df15m = _make_trend_df(n=230, start=100.0, step=0.25, freq="15min", vol=3000.0)
+    df5m = _make_trend_df(n=230, start=120.0, step=0.12, freq="5min", vol=1000.0, wave_amp=1.2)
+    for offset, drop in [(-5, 0.25), (-4, 0.5), (-3, 0.7)]:
+        idx_p = df5m.index[offset]
+        df5m.loc[idx_p, "close"] = float(df5m.loc[idx_p, "close"]) - drop
+        df5m.loc[idx_p, "open"] = float(df5m.loc[idx_p, "close"]) + 0.2
+        df5m.loc[idx_p, "low"] = float(df5m.loc[idx_p, "close"]) - 0.3
+    pre = enrich_indicators(df5m.iloc[:-1], drop_live_bar=False)
+    vwap_val = float(pre["vwap"].iloc[-1])
+    ema20_val = float(pre["ema20"].iloc[-1])
+    close_target = max(vwap_val, ema20_val) + 0.35
+    idx_sig = df5m.index[-2]
+    df5m.loc[idx_sig, "open"] = close_target - 0.35
+    df5m.loc[idx_sig, "low"] = ema20_val - 0.10
+    df5m.loc[idx_sig, "close"] = close_target
+    df5m.loc[idx_sig, "high"] = close_target + 0.2
+    df5m.loc[idx_sig, "volume"] = 2200.0
+
+    bearish_btc = BtcRegime(
+        bias="BEARISH",
+        shock="NONE",
+        last_close=43000.0,
+        atr_5m=150.0,
+        summary_tr="Düşüş Eğilimli | Şok Yok",
+    )
+    res = evaluate_symbol_setup(
+        symbol="ETH/USDT:USDT",
+        df_5m=df5m,
+        df_15m=df15m,
+        df_1h=df1h,
+        live_price=close_target,
+        btc_regime=bearish_btc,
+        deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
+        settings=settings,
+        drop_live_bar=True,
+    )
+    assert res.signal is None
+    assert any("BTC 15d eğilimi ters yönde" in r for r in res.rejection_reasons_tr)

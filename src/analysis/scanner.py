@@ -132,7 +132,7 @@ async def scan_universe(
         if res.signal is None:
             reason = res.rejection_reasons_tr[0] if res.rejection_reasons_tr else "Skor eşiği altında"
             return None, f"{pair.symbol}: {reason}"
-        plan, risk_err = build_trade_plan(res.signal, settings)
+        plan, risk_err = build_trade_plan(res.signal, settings, min_notional=pair.min_notional)
         if plan is None:
             return None, f"{pair.symbol}: {risk_err}"
         return plan, None
@@ -220,7 +220,7 @@ async def scan_single_symbol(
             diagnostics_tr=res.rejection_reasons_tr or ["Uygun scalp kurulumu bulunamadı."],
         )
 
-    plan, risk_err = build_trade_plan(res.signal, settings)
+    plan, risk_err = build_trade_plan(res.signal, settings, min_notional=pair.min_notional)
     if plan is None:
         return SingleScanOutput(
             symbol=symbol,

@@ -60,6 +60,20 @@ def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str
     ob_txt = f"{plan.orderbook_imbalance:+.2f}" if plan.orderbook_imbalance is not None else "Veri yok"
     reasons_html = "\n".join(f"• {html.escape(r)}" for r in plan.reasons_tr)
 
+    w1, w2, w3 = plan.tp_weights
+    tp1_line = (
+        f"✅ <b>TP1 (%{int(w1 * 100)} | Stop→{p(plan.sl_after_tp1)}):</b> <code>{p(plan.tp1)}</code> (Net {plan.net_rr_tp1:.2f}R)\n"
+        if w1 > 0
+        else ""
+    )
+    tp2_note = " | Stop→BE" if w3 > 0 else ""
+    tp2_line = f"✅ <b>TP2 (%{int(w2 * 100)}{tp2_note}):</b> <code>{p(plan.tp2)}</code> (Net {plan.net_rr_tp2:.2f}R)\n"
+    tp3_line = (
+        f"✅ <b>TP3 (%{int(w3 * 100)}):</b> <code>{p(plan.tp3)}</code> (Net {plan.net_rr_tp3:.2f}R)\n"
+        if w3 > 0
+        else ""
+    )
+
     tf_tr = "15d" if plan.signal_tf == "15m" else "5d"
     return (
         f"{dir_emoji} <b>{html.escape(plan.symbol)}</b> — <b>{dir_tr}</b> [{tf_tr}]\n"
@@ -67,9 +81,8 @@ def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str
         f"🎯 <b>Giriş Bölgesi:</b> <code>{p(plan.entry_zone_low)}</code> - <code>{p(plan.entry_zone_high)}</code> "
         f"(Anlık: <code>{p(plan.entry_price)}</code>)\n"
         f"🛑 <b>Stop (Mark):</b> <code>{p(plan.stop_loss)}</code> (-%{plan.sl_pct * 100:.2f})\n"
-        f"✅ <b>TP1 (%40 | Stop→{p(plan.sl_after_tp1)}):</b> <code>{p(plan.tp1)}</code> (Net {plan.net_rr_tp1:.2f}R)\n"
-        f"✅ <b>TP2 (%40 | Stop→BE):</b> <code>{p(plan.tp2)}</code> (Net {plan.net_rr_tp2:.2f}R)\n"
-        f"✅ <b>TP3 (%20):</b> <code>{p(plan.tp3)}</code> (Net {plan.net_rr_tp3:.2f}R)\n\n"
+        f"{tp1_line}{tp2_line}{tp3_line}"
+        f"📐 <b>Kâr Al Planı:</b> {html.escape(plan.tp_split_label_tr)}\n\n"
         f"⚡ <b>Hızlı Emir Bileti (Tek Dokunuş Kopyala):</b>\n"
         f"• Tutar (USDT): <code>{plan.notional_usdt:.1f}</code> | Miktar: <code>{_fmt_qty(qty)}</code>\n"
         f"• Kaldıraç: <code>{plan.recommended_leverage}x</code> (İzole) | Teminat: <code>{plan.margin_usdt:.1f}</code> | Risk: ${plan.risk_usdt:,.2f}\n\n"
@@ -85,13 +98,14 @@ def format_signal_card_plain_tr(plan: TradePlan, price_fmt: Callable[[str, float
     ob_txt = f"{plan.orderbook_imbalance:+.2f}" if plan.orderbook_imbalance is not None else "Veri yok"
     reasons_txt = "\n  - ".join(plan.reasons_tr)
     tf_tr = "15d" if plan.signal_tf == "15m" else "5d"
+    w1, w2, w3 = plan.tp_weights
     return (
         f"[{plan.symbol}] YÖN: {plan.direction} [{tf_tr}] | Kurulum: {plan.setup_name_tr} | Skor: {plan.score}/100\n"
         f"  Giriş Bölgesi: {p(plan.entry_zone_low)} - {p(plan.entry_zone_high)} (Anlık: {p(plan.entry_price)})\n"
         f"  Stop Loss    : {p(plan.stop_loss)} (-%{plan.sl_pct * 100:.2f})\n"
-        f"  TP1 (%40)    : {p(plan.tp1)} (Net {plan.net_rr_tp1:.2f}R | Stop→{p(plan.sl_after_tp1)})\n"
-        f"  TP2 (%40 BE) : {p(plan.tp2)} (Net {plan.net_rr_tp2:.2f}R)\n"
-        f"  TP3 (%20)    : {p(plan.tp3)} (Net {plan.net_rr_tp3:.2f}R)\n"
+        f"  TP1 (%{int(w1*100):2d})    : {p(plan.tp1)} (Net {plan.net_rr_tp1:.2f}R | Stop→{p(plan.sl_after_tp1)})\n"
+        f"  TP2 (%{int(w2*100):2d})    : {p(plan.tp2)} (Net {plan.net_rr_tp2:.2f}R)\n"
+        f"  TP3 (%{int(w3*100):2d})    : {p(plan.tp3)} (Net {plan.net_rr_tp3:.2f}R) | Plan: {plan.tp_split_label_tr}\n"
         f"  Güvenli Kaldıraç: {plan.recommended_leverage}x | Pozisyon: ${plan.notional_usdt:,.1f} "
         f"(Teminat: ${plan.margin_usdt:,.1f} | Risk: ${plan.risk_usdt:,.2f})\n"
         f"  Türev Veri   : Fonlama %{plan.funding_rate * 100:+.4f} | 15d OI: {oi_txt} | Emir Dengesi: {ob_txt}\n"
@@ -502,8 +516,14 @@ class ScalpTelegramBot:
                 return
             sig_id = self.journal.add_signal(plan, decision="APPROVED")
             warn = ""
+            same_dir_count = sum(1 for r in open_now if r["direction"] == plan.direction)
+            if same_dir_count >= self.settings.max_same_direction_positions:
+                warn += (
+                    f"\n⚠️ <i>Korelasyon uyarısı: Aynı yönde ({plan.direction}) {same_dir_count + 1} açık pozisyon oldu "
+                    f"(önerilen maks: {self.settings.max_same_direction_positions}).</i>"
+                )
             if len(open_now) >= self.settings.max_open_positions:
-                warn = f"\n⚠️ <i>Not: Açık pozisyon sayısı {len(open_now) + 1} oldu (önerilen maks: {self.settings.max_open_positions}).</i>"
+                warn += f"\n⚠️ <i>Not: Açık pozisyon sayısı {len(open_now) + 1} oldu (önerilen maks: {self.settings.max_open_positions}).</i>"
             card = format_signal_card_tr(plan, self.client.format_price)
             await cq.edit_message_text(
                 f"{card}\n\n✅ <b>ONAYLANDI (#{sig_id})</b> — Portföye eklendi, TP/SL otomatik takip ediliyor.{warn}",

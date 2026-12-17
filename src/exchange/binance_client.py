@@ -45,6 +45,7 @@ class PairSnapshot:
     bid: float
     ask: float
     spread_pct: float
+    min_notional: float = 5.0
 
 
 class BinanceFuturesClient:
@@ -69,6 +70,15 @@ class BinanceFuturesClient:
 
     async def close(self) -> None:
         await self.exchange.close()
+
+    def get_min_notional(self, symbol: str, last_price: float = 0.0) -> float:
+        mkt = self.exchange.markets.get(symbol, {}) if self._markets_loaded else {}
+        limits = mkt.get("limits", {})
+        min_cost = float((limits.get("cost") or {}).get("min") or 5.0)
+        min_amt = float((limits.get("amount") or {}).get("min") or 0.0)
+        if last_price > 0 and min_amt > 0:
+            return max(min_cost, min_amt * last_price)
+        return max(5.0, min_cost)
 
     def _is_active_usdt_perp(self, market: dict[str, Any]) -> bool:
         if not market.get("active", False):
@@ -182,6 +192,7 @@ class BinanceFuturesClient:
                 bid=bid,
                 ask=ask,
                 spread_pct=spread_pct,
+                min_notional=self.get_min_notional(sym, last_price),
             )
             if sym == "BTC/USDT:USDT":
                 btc_snapshot = snap
@@ -224,6 +235,7 @@ class BinanceFuturesClient:
             bid=bid,
             ask=ask,
             spread_pct=spread_pct,
+            min_notional=self.get_min_notional(symbol, last_price),
         )
 
     @staticmethod
