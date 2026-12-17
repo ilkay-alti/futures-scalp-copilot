@@ -7,13 +7,22 @@ import time
 import uuid
 from typing import Callable
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MenuButtonCommands,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 
 from src.analysis.scanner import scan_single_symbol, scan_universe
@@ -23,6 +32,17 @@ from src.config import Settings
 from src.exchange.binance_client import BinanceFuturesClient
 from src.risk.planner import TradePlan
 from src.storage.journal import SignalJournal
+
+BOT_COMMANDS = [
+    BotCommand("scan", "İlk 30 pariteyi tara | Tek coin: /scan BTC"),
+    BotCommand("portfoy", "Kasa gidişatı, net PnL ($) ve son işlemler"),
+    BotCommand("open", "Açık onaylı pozisyonları ve hedefleri listele"),
+    BotCommand("watch", "5d oto-tarama durumu | /watch on veya off"),
+    BotCommand("risk", "Kasa ve risk ayarla | Örn: /risk 100 2.0"),
+    BotCommand("close", "Açık pozisyonu kapat | Örn: /close 1"),
+    BotCommand("stats", "Kurulum bazlı kazanma oranı ve R istatistiği"),
+    BotCommand("help", "Tüm komutların açıklama ve kullanım rehberi"),
+]
 
 STATUS_LABELS_TR = {
     "OPEN": "AÇIK",
@@ -182,6 +202,15 @@ class ScalpTelegramBot:
             ]
         )
 
+    def _main_reply_keyboard(self) -> ReplyKeyboardMarkup:
+        return ReplyKeyboardMarkup(
+            [
+                ["🔍 Piyasayı Tara", "💼 Portföy", "📌 Açık İşlemler"],
+                ["📡 Oto-Tarama", "📊 İstatistik", "❓ Komut Rehberi"],
+            ],
+            resize_keyboard=True,
+        )
+
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
             return
@@ -193,21 +222,48 @@ class ScalpTelegramBot:
         watch_str = "AÇIK (5d mum kapanışı)" if self.auto_scan_enabled else "KAPALI"
         msg = (
             "<b>Binance USDT-M Kaldıraçlı Scalp Analiz Botu</b>\n\n"
-            "<b>Komutlar:</b>\n"
-            "• <code>/scan</code> — En yüksek hacimli ilk 30 pariteyi manuel tarar\n"
-            "• <code>/scan BTC</code> — Tek parite için derin MTF + türev analizi\n"
-            "• <code>/watch on|off</code> — Otomatik 5d taramayı açar/kapatır\n"
-            "• <code>/portfoy</code> — Kasa gidişatı, net kâr/zarar ($) ve dönem özeti\n"
-            "• <code>/open</code> — Şu an açık olan onaylı pozisyonları listeler\n"
-            "• <code>/close ID</code> — Açık pozisyonu anlık fiyattan manuel kapatır\n"
-            "• <code>/stats</code> — Kurulum bazlı başarı ve R istatistikleri\n"
-            "• <code>/risk 1000 1.0</code> — Başlangıç kasası (USDT) ve risk (%) ayarlar\n\n"
-            f"⚙️ <b>Aktif Ayarlar:</b> Başlangıç Kasası ${self.settings.account_equity_usdt:,.0f} | "
-            f"Risk %{self.settings.risk_per_trade_pct:.2f} | Maks Kaldıraç {self.settings.max_leverage}x | "
+            "<b>📌 Komutlar ve Kullanım Rehberi:</b>\n"
+            "• <code>/scan</code> — En hacimli ilk 30 pariteyi tarar\n"
+            "  <i>Örnek:</i> <code>/scan BTC</code> (tek parite analizi + eleme nedenleri)\n"
+            "• <code>/portfoy</code> — Başlangıç/güncel kasa ($), net kâr/zarar ve son işlemler\n"
+            "• <code>/open</code> — Şu an açık onaylı pozisyonları ve TP/SL seviyelerini listeler\n"
+            "• <code>/watch</code> — 5 dakikalık otomatik taramayı ve kalan süreyi gösterir\n"
+            "  <i>Örnek:</i> <code>/watch on</code> veya <code>/watch off</code>\n"
+            "• <code>/risk</code> — Kasa (USDT) ve işlem başı risk (%) ayarlar\n"
+            "  <i>Örnek:</i> <code>/risk 100 2.0</code> ($100 kasa, işlem başı %2 risk)\n"
+            "• <code>/close</code> — Açık pozisyonu anlık fiyattan manuel kapatır\n"
+            "  <i>Örnek:</i> <code>/close 1</code> (#1 numaralı işlemi kapatır)\n"
+            "• <code>/stats</code> — Kurulum bazlı (A/B/C) kazanma oranı ve R istatistiği\n"
+            "• <code>/help</code> — Bu rehberi ve alt hızlı butonları açar\n\n"
+            f"⚙️ <b>Aktif Ayarlar:</b> Kasa <b>${self.settings.account_equity_usdt:,.0f}</b> | "
+            f"Risk <b>%{self.settings.risk_per_trade_pct:.2f}</b> | Maks Kaldıraç {self.settings.max_leverage}x | "
             f"Oto-Tarama: <b>{watch_str}</b>"
         )
         if update.effective_message:
-            await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
+            await update.effective_message.reply_text(
+                msg,
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_reply_keyboard(),
+            )
+
+    async def on_quick_button(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update) or not update.effective_message:
+            return
+        txt = (update.effective_message.text or "").strip()
+        if txt == "🔍 Piyasayı Tara":
+            context.args = []
+            await self.cmd_scan(update, context)
+        elif txt == "💼 Portföy":
+            await self.cmd_portfolio(update, context)
+        elif txt == "📌 Açık İşlemler":
+            await self.cmd_open(update, context)
+        elif txt == "📡 Oto-Tarama":
+            context.args = []
+            await self.cmd_watch(update, context)
+        elif txt == "📊 İstatistik":
+            await self.cmd_stats(update, context)
+        elif txt == "❓ Komut Rehberi":
+            await self.cmd_help(update, context)
 
     async def cmd_watch(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.effective_message:
@@ -645,6 +701,11 @@ class ScalpTelegramBot:
 
     async def _post_init(self, app: Application) -> None:
         await self.client.connect()
+        try:
+            await app.bot.set_my_commands(BOT_COMMANDS)
+            await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        except Exception:
+            pass
         self._tracker_task = asyncio.create_task(self._tracker_loop(app))
         self._autoscan_task = asyncio.create_task(self._auto_scan_loop(app))
 
@@ -676,4 +737,5 @@ class ScalpTelegramBot:
         app.add_handler(CommandHandler("close", self.cmd_close))
         app.add_handler(CommandHandler("risk", self.cmd_risk))
         app.add_handler(CallbackQueryHandler(self.on_callback))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.on_quick_button))
         return app
