@@ -41,6 +41,7 @@ BOT_COMMANDS = [
     BotCommand("risk", "Kasa ve risk ayarla | Örn: /risk 100 2.0"),
     BotCommand("close", "Açık pozisyonu kapat | Örn: /close 1"),
     BotCommand("stats", "Kurulum bazlı kazanma oranı ve R istatistiği"),
+    BotCommand("clear", "Sohbetteki bot mesajlarını temizle"),
     BotCommand("help", "Tüm komutların açıklama ve kullanım rehberi"),
 ]
 
@@ -144,8 +145,16 @@ class ScalpTelegramBot:
         self._plan_cache: dict[str, tuple[float, TradePlan]] = {}
         self._last_notified: dict[str, float] = {}
         self._known_chats: set[int] = set()
+        self._chat_msg_ids: dict[int, set[int]] = {}
         self._tracker_task: asyncio.Task[None] | None = None
         self._autoscan_task: asyncio.Task[None] | None = None
+
+    def _remember_msg(self, chat_id: int, msg_id: int) -> None:
+        bucket = self._chat_msg_ids.setdefault(chat_id, set())
+        bucket.add(msg_id)
+        if len(bucket) > 200:
+            trimmed = sorted(bucket)[-200:]
+            self._chat_msg_ids[chat_id] = set(trimmed)
 
     def _is_authorized(self, update: Update) -> bool:
         allowed = self.settings.allowed_user_ids
@@ -206,7 +215,8 @@ class ScalpTelegramBot:
         return ReplyKeyboardMarkup(
             [
                 ["🔍 Piyasayı Tara", "💼 Portföy", "📌 Açık İşlemler"],
-                ["📡 Oto-Tarama", "📊 İstatistik", "❓ Komut Rehberi"],
+                ["📡 Oto-Tarama", "📊 İstatistik", "🧹 Temizle"],
+                ["❓ Komut Rehberi"],
             ],
             resize_keyboard=True,
         )
@@ -234,6 +244,7 @@ class ScalpTelegramBot:
             "• <code>/close</code> — Açık pozisyonu anlık fiyattan manuel kapatır\n"
             "  <i>Örnek:</i> <code>/close 1</code> (#1 numaralı işlemi kapatır)\n"
             "• <code>/stats</code> — Kurulum bazlı (A/B/C) kazanma oranı ve R istatistiği\n"
+            "• <code>/clear</code> — Sohbetteki son bot mesajlarını temizler (<code>/temizle</code>)\n"
             "• <code>/help</code> — Bu rehberi ve alt hızlı butonları açar\n\n"
             f"⚙️ <b>Aktif Ayarlar:</b> Kasa <b>${self.settings.account_equity_usdt:,.0f}</b> | "
             f"Risk <b>%{self.settings.risk_per_trade_pct:.2f}</b> | Maks Kaldıraç {self.settings.max_leverage}x | "
@@ -262,8 +273,40 @@ class ScalpTelegramBot:
             await self.cmd_watch(update, context)
         elif txt == "📊 İstatistik":
             await self.cmd_stats(update, context)
+        elif txt == "🧹 Temizle":
+            await self.cmd_clear(update, context)
         elif txt == "❓ Komut Rehberi":
             await self.cmd_help(update, context)
+
+    async def cmd_clear(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update) or not update.effective_chat or not update.effective_message:
+            return
+        chat_id = update.effective_chat.id
+        cur_id = update.effective_message.message_id
+        candidates = set(self._chat_msg_ids.get(chat_id, set()))
+        candidates.update(range(max(1, cur_id - 60), cur_id + 1))
+
+        deleted = 0
+        id_list = sorted(candidates, reverse=True)
+        for i in range(0, len(id_list), 12):
+            batch = id_list[i : i + 12]
+            results = await asyncio.gather(
+                *(context.bot.delete_message(chat_id=chat_id, message_id=mid) for mid in batch),
+                return_exceptions=True,
+            )
+            deleted += sum(1 for r in results if r is True)
+
+        self._chat_msg_ids[chat_id] = set()
+        notice = await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🧹 <b>{deleted}</b> mesaj temizlendi.\n"
+                "<i>Not: Telegram kısıtı gereği son 48 saatten eski mesajlar yalnızca sohbet geçmişini temizleyerek silinebilir.</i>"
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._main_reply_keyboard(),
+        )
+        self._remember_msg(chat_id, notice.message_id)
 
     async def cmd_watch(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.effective_message:
@@ -733,6 +776,7 @@ class ScalpTelegramBot:
         app.add_handler(CommandHandler("watch", self.cmd_watch))
         app.add_handler(CommandHandler(["portfoy", "portfolio"], self.cmd_portfolio))
         app.add_handler(CommandHandler("stats", self.cmd_stats))
+        app.add_handler(CommandHandler(["clear", "temizle"], self.cmd_clear))
         app.add_handler(CommandHandler("open", self.cmd_open))
         app.add_handler(CommandHandler("close", self.cmd_close))
         app.add_handler(CommandHandler("risk", self.cmd_risk))
