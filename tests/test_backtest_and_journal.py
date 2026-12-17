@@ -117,6 +117,57 @@ def test_journal_idempotent_multi_poll_and_sl(tmp_path: Path) -> None:
     assert stats["win_rate"] == 50.0
 
 
+def test_journal_approve_reject_manual_close_and_portfolio(tmp_path: Path) -> None:
+    db_file = tmp_path / "portfolio.db"
+    journal = SignalJournal(db_path=str(db_file))
+    t0 = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+
+    # Rejected signal enters cooldown but must not enter open positions or PnL stats
+    rej_id = journal.add_signal(_sample_plan("BTC/USDT:USDT", "LONG"), created_at=t0, decision="REJECTED")
+    assert rej_id > 0
+    assert journal.has_recent_signal("BTC/USDT:USDT", minutes=30)
+    assert journal.get_open_signals() == []
+
+    # Approved trade closed manually from OPEN (+1% price move minus 0.13% cost)
+    id_open = journal.add_signal(_sample_plan("ETH/USDT:USDT", "LONG"), created_at=t0, decision="APPROVED")
+    ev_open = journal.manual_close_signal(id_open, close_price=101.0, now_utc=t0 + timedelta(minutes=10))
+    assert ev_open is not None
+    assert ev_open["new_status"] == "MANUAL_CLOSE"
+    assert ev_open["realized_r"] > 0
+    assert ev_open["realized_usdt"] > 0
+
+    # Approved trade reaches TP1_TRAIL then gets manually closed at 101.5
+    id_tp1 = journal.add_signal(_sample_plan("SOL/USDT:USDT", "LONG"), created_at=t0, decision="APPROVED")
+    idx = pd.date_range(t0, periods=3, freq="5min")
+    bars_tp1 = pd.DataFrame(
+        {
+            "open": [100.0, 100.5, 101.3],
+            "high": [100.4, 101.4, 101.5],
+            "low": [99.8, 100.2, 101.0],
+            "close": [100.3, 101.3, 101.4],
+            "volume": [1000.0, 1000.0, 1000.0],
+        },
+        index=idx,
+    )
+    row_tp1 = [r for r in journal.get_open_signals() if r["id"] == id_tp1][0]
+    ev_tp1 = journal.evaluate_signal_with_bars(row_tp1, bars_tp1, expiry_hours=12, now_utc=t0 + timedelta(minutes=15))
+    assert ev_tp1 is not None and ev_tp1["new_status"] == "TP1_TRAIL"
+
+    ev_close2 = journal.manual_close_signal(id_tp1, close_price=101.5, now_utc=t0 + timedelta(minutes=20))
+    assert ev_close2 is not None
+    assert ev_close2["new_status"] == "MANUAL_CLOSE"
+    assert ev_close2["realized_r"] > ev_tp1["realized_r"]
+
+    pf = journal.get_portfolio_summary(initial_equity=1000.0, now_utc=t0 + timedelta(minutes=20))
+    assert pf["initial_equity"] == 1000.0
+    assert pf["closed_count"] == 2
+    assert pf["rejected_count"] == 1
+    assert pf["open_count"] == 0
+    assert pf["current_equity"] > 1000.0
+    assert pf["today_pnl_usdt"] == pf["realized_pnl_usdt"]
+    assert len(pf["recent_trades"]) == 2
+
+
 def test_backtest_zero_lookahead_and_inf_pf_format() -> None:
     settings = Settings(min_signal_score=50)
     idx_5m = pd.date_range("2026-12-01 00:00:00+00:00", periods=320, freq="5min")

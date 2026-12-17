@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     db_path: str = "data/signals.db"
     ohlcv_cache_ttl_sec: int = 30
 
+    auto_scan_enabled: bool = True
+    auto_scan_cooldown_min: int = 30
+    auto_scan_max_alerts_per_cycle: int = 3
+    max_open_positions: int = 3
+    daily_loss_limit_r: float = 3.0
+
     @property
     def allowed_user_ids(self) -> set[int]:
         if not self.telegram_allowed_user_ids.strip():

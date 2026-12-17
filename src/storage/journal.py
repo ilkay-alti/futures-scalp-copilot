@@ -12,7 +12,7 @@ from src.risk.planner import TradePlan
 
 
 class SignalJournal:
-    """SQLite persistence and idempotent live TP/SL outcome tracker for tracked signals."""
+    """SQLite persistence, approve/reject tracking, portfolio PnL, and idempotent TP/SL tracker."""
 
     def __init__(self, db_path: str = "data/signals.db") -> None:
         self.db_path = Path(db_path)
@@ -45,13 +45,30 @@ class SignalJournal:
                     status TEXT NOT NULL DEFAULT 'OPEN',
                     realized_r REAL NOT NULL DEFAULT 0.0,
                     closed_at TEXT,
-                    meta_json TEXT NOT NULL
+                    meta_json TEXT NOT NULL,
+                    decision TEXT NOT NULL DEFAULT 'APPROVED',
+                    realized_usdt REAL NOT NULL DEFAULT 0.0
                 )
                 """
             )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(signals)").fetchall()}
+            if "decision" not in cols:
+                conn.execute("ALTER TABLE signals ADD COLUMN decision TEXT NOT NULL DEFAULT 'APPROVED'")
+            if "realized_usdt" not in cols:
+                conn.execute("ALTER TABLE signals ADD COLUMN realized_usdt REAL NOT NULL DEFAULT 0.0")
 
-    def add_signal(self, plan: TradePlan, created_at: datetime | None = None) -> int:
+    def add_signal(
+        self,
+        plan: TradePlan,
+        created_at: datetime | None = None,
+        decision: str = "APPROVED",
+    ) -> int:
         ts = (created_at or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        norm_decision = decision.upper()
+        is_rejected = norm_decision == "REJECTED"
+        init_status = "REJECTED" if is_rejected else "OPEN"
+        closed_at = ts if is_rejected else None
+
         meta = {
             "net_rr_tp1": plan.net_rr_tp1,
             "net_rr_tp2": plan.net_rr_tp2,
@@ -67,8 +84,8 @@ class SignalJournal:
                 INSERT INTO signals (
                     created_at, symbol, direction, setup_type, score,
                     entry, sl, tp1, tp2, tp3, leverage, risk_usdt,
-                    status, realized_r, closed_at, meta_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 0.0, NULL, ?)
+                    status, realized_r, closed_at, meta_json, decision, realized_usdt
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, 0.0)
                 """,
                 (
                     ts,
@@ -83,15 +100,23 @@ class SignalJournal:
                     plan.tp3,
                     plan.recommended_leverage,
                     plan.risk_usdt,
+                    init_status,
+                    closed_at,
                     json.dumps(meta),
+                    norm_decision,
                 ),
             )
             return int(cur.lastrowid)
 
+    def get_signal_by_id(self, signal_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM signals WHERE id = ?", (signal_id,)).fetchone()
+        return dict(row) if row else None
+
     def get_open_signals(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM signals WHERE closed_at IS NULL ORDER BY id DESC"
+                "SELECT * FROM signals WHERE decision = 'APPROVED' AND closed_at IS NULL ORDER BY id DESC"
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -111,7 +136,10 @@ class SignalJournal:
         expiry_hours: int = 12,
         now_utc: datetime | None = None,
     ) -> dict[str, Any] | None:
-        """Deterministically replays signal from OPEN across bars since created_at (100% idempotent)."""
+        """Deterministically replays an approved signal from OPEN across bars since created_at."""
+        if row.get("decision", "APPROVED") != "APPROVED":
+            return None
+
         now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         created_at = datetime.fromisoformat(row["created_at"]).astimezone(timezone.utc)
         meta = json.loads(row["meta_json"] or "{}")
@@ -125,6 +153,7 @@ class SignalJournal:
         tp1 = float(row["tp1"])
         tp2 = float(row["tp2"])
         tp3 = float(row["tp3"])
+        risk_usdt = float(row["risk_usdt"])
         direction = row["direction"]
 
         sl_dist = abs(entry - orig_sl)
@@ -187,11 +216,12 @@ class SignalJournal:
         if sim_status == old_status and sim_closed == old_closed:
             return None
 
+        realized_usdt = round(sim_r * risk_usdt, 2)
         closed_at_val = now.isoformat() if sim_closed else None
         with self._connect() as conn:
             conn.execute(
-                "UPDATE signals SET status = ?, realized_r = ?, closed_at = ? WHERE id = ?",
-                (sim_status, sim_r, closed_at_val, row["id"]),
+                "UPDATE signals SET status = ?, realized_r = ?, realized_usdt = ?, closed_at = ? WHERE id = ?",
+                (sim_status, sim_r, realized_usdt, closed_at_val, row["id"]),
             )
         return {
             "id": row["id"],
@@ -200,7 +230,61 @@ class SignalJournal:
             "old_status": old_status,
             "new_status": sim_status,
             "realized_r": sim_r,
+            "realized_usdt": realized_usdt,
             "closed": sim_closed,
+        }
+
+    def manual_close_signal(
+        self,
+        signal_id: int,
+        close_price: float,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Manually closes an open approved signal at close_price and computes remaining leg R/USDT."""
+        row = self.get_signal_by_id(signal_id)
+        if not row or row.get("decision") != "APPROVED" or row["closed_at"] is not None:
+            return None
+
+        now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        meta = json.loads(row["meta_json"] or "{}")
+        cost_pct = float(meta.get("round_trip_cost_pct", 0.0013))
+        entry = float(row["entry"])
+        orig_sl = float(row["sl"])
+        sl_pct = abs(entry - orig_sl) / entry if entry > 0 else 0.01
+        denom = sl_pct + cost_pct
+
+        move_pct = (close_price - entry) / entry if row["direction"] == "LONG" else (entry - close_price) / entry
+        leg_r = (move_pct - cost_pct) / denom if denom > 0 else 0.0
+
+        status = row["status"]
+        prior_r = float(row["realized_r"])
+        if status == "TP1_TRAIL":
+            rem_weight = 0.6
+        elif status == "TP2_BE":
+            rem_weight = 0.2
+        else:
+            rem_weight = 1.0
+            prior_r = 0.0
+
+        total_r = round(prior_r + rem_weight * leg_r, 4)
+        realized_usdt = round(total_r * float(row["risk_usdt"]), 2)
+        closed_at_val = now.isoformat()
+
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE signals SET status = 'MANUAL_CLOSE', realized_r = ?, realized_usdt = ?, closed_at = ? WHERE id = ?",
+                (total_r, realized_usdt, closed_at_val, signal_id),
+            )
+        return {
+            "id": signal_id,
+            "symbol": row["symbol"],
+            "direction": row["direction"],
+            "old_status": status,
+            "new_status": "MANUAL_CLOSE",
+            "close_price": close_price,
+            "realized_r": total_r,
+            "realized_usdt": realized_usdt,
+            "closed": True,
         }
 
     async def evaluate_open_signals(self, client: Any, expiry_hours: int = 12) -> list[dict[str, Any]]:
@@ -227,7 +311,7 @@ class SignalJournal:
 
     def get_stats(self) -> dict[str, Any]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM signals").fetchall()
+            rows = conn.execute("SELECT * FROM signals WHERE decision = 'APPROVED'").fetchall()
         records = [dict(r) for r in rows]
         total = len(records)
         open_count = sum(1 for r in records if r["closed_at"] is None)
@@ -256,5 +340,125 @@ class SignalJournal:
             "win_rate": win_rate,
             "total_r": total_r,
             "avg_r": avg_r,
+            "by_setup": by_setup,
+        }
+
+    def get_portfolio_summary(
+        self,
+        initial_equity: float,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Computes full USDT equity, drawdown, daily PnL, and setup breakdown for approved trades."""
+        now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        today_date = now.date()
+
+        with self._connect() as conn:
+            approved_rows = conn.execute(
+                "SELECT * FROM signals WHERE decision = 'APPROVED' ORDER BY id ASC"
+            ).fetchall()
+            rejected_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM signals WHERE decision = 'REJECTED'"
+            ).fetchone()
+
+        approved = [dict(r) for r in approved_rows]
+        rejected_count = int(rejected_row["cnt"]) if rejected_row else 0
+
+        open_rows = [r for r in approved if r["closed_at"] is None]
+        closed_rows = [r for r in approved if r["closed_at"] is not None]
+
+        # Realized PnL from closed trades + locked partial profits on open trades
+        realized_pnl_usdt = sum(
+            float(r["realized_usdt"]) if float(r["realized_usdt"]) != 0.0 or float(r["realized_r"]) == 0.0
+            else float(r["realized_r"]) * float(r["risk_usdt"])
+            for r in approved
+        )
+        current_equity = initial_equity + realized_pnl_usdt
+        return_pct = (realized_pnl_usdt / initial_equity * 100.0) if initial_equity > 0 else 0.0
+
+        wins = [r for r in closed_rows if float(r["realized_r"]) > 0]
+        losses = [r for r in closed_rows if float(r["realized_r"]) < 0]
+        win_rate = (len(wins) / len(closed_rows) * 100.0) if closed_rows else 0.0
+        total_r = sum(float(r["realized_r"]) for r in closed_rows)
+        avg_r = (total_r / len(closed_rows)) if closed_rows else 0.0
+
+        gross_pos = sum(float(r["realized_r"]) for r in closed_rows if float(r["realized_r"]) > 0)
+        gross_neg = abs(sum(float(r["realized_r"]) for r in closed_rows if float(r["realized_r"]) < 0))
+        if gross_neg > 0:
+            profit_factor = gross_pos / gross_neg
+        elif gross_pos > 0:
+            profit_factor = float("inf")
+        else:
+            profit_factor = 0.0
+
+        eq_r = 0.0
+        peak_r = 0.0
+        max_dd_r = 0.0
+        eq_usdt = initial_equity
+        peak_usdt = initial_equity
+        max_dd_usdt = 0.0
+        for r in closed_rows:
+            r_val = float(r["realized_r"])
+            u_val = float(r["realized_usdt"]) if float(r["realized_usdt"]) != 0.0 or r_val == 0.0 else r_val * float(r["risk_usdt"])
+            eq_r += r_val
+            peak_r = max(peak_r, eq_r)
+            max_dd_r = max(max_dd_r, peak_r - eq_r)
+            eq_usdt += u_val
+            peak_usdt = max(peak_usdt, eq_usdt)
+            max_dd_usdt = max(max_dd_usdt, peak_usdt - eq_usdt)
+
+        today_r = 0.0
+        today_pnl_usdt = 0.0
+        for r in closed_rows:
+            try:
+                c_dt = datetime.fromisoformat(r["closed_at"]).astimezone(timezone.utc)
+                if c_dt.date() == today_date:
+                    r_val = float(r["realized_r"])
+                    u_val = float(r["realized_usdt"]) if float(r["realized_usdt"]) != 0.0 or r_val == 0.0 else r_val * float(r["risk_usdt"])
+                    today_r += r_val
+                    today_pnl_usdt += u_val
+            except Exception:
+                continue
+
+        open_risk_usdt = 0.0
+        for r in open_rows:
+            if r["status"] == "OPEN":
+                open_risk_usdt += float(r["risk_usdt"])
+            elif r["status"] == "TP1_TRAIL":
+                open_risk_usdt += float(r["risk_usdt"]) * 0.6 * 0.35
+
+        by_setup: dict[str, dict[str, Any]] = {}
+        for r in closed_rows:
+            st = r["setup_type"]
+            b = by_setup.setdefault(st, {"total": 0, "wins": 0, "total_r": 0.0, "pnl_usdt": 0.0})
+            r_val = float(r["realized_r"])
+            u_val = float(r["realized_usdt"]) if float(r["realized_usdt"]) != 0.0 or r_val == 0.0 else r_val * float(r["risk_usdt"])
+            b["total"] += 1
+            if r_val > 0:
+                b["wins"] += 1
+            b["total_r"] += r_val
+            b["pnl_usdt"] += u_val
+
+        recent_trades = sorted(closed_rows, key=lambda x: x["id"], reverse=True)[:5]
+
+        return {
+            "initial_equity": initial_equity,
+            "current_equity": current_equity,
+            "realized_pnl_usdt": realized_pnl_usdt,
+            "return_pct": return_pct,
+            "total_r": total_r,
+            "avg_r": avg_r,
+            "win_rate": win_rate,
+            "profit_factor": profit_factor,
+            "max_drawdown_r": max_dd_r,
+            "max_drawdown_usdt": max_dd_usdt,
+            "open_count": len(open_rows),
+            "open_risk_usdt": round(open_risk_usdt, 2),
+            "closed_count": len(closed_rows),
+            "wins": len(wins),
+            "losses": len(losses),
+            "rejected_count": rejected_count,
+            "today_r": today_r,
+            "today_pnl_usdt": today_pnl_usdt,
+            "recent_trades": recent_trades,
             "by_setup": by_setup,
         }

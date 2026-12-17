@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import math
 import time
 import uuid
 from typing import Callable
@@ -30,6 +31,8 @@ STATUS_LABELS_TR = {
     "TP3": "TP3 Tamamlandı",
     "SL": "Stop Oldu",
     "EXPIRED": "Süre Doldu",
+    "MANUAL_CLOSE": "Manuel Kapatıldı",
+    "REJECTED": "Reddedildi",
 }
 
 
@@ -88,9 +91,12 @@ class ScalpTelegramBot:
         self.client = BinanceFuturesClient(cache_ttl_sec=settings.ohlcv_cache_ttl_sec)
         self.journal = SignalJournal(db_path=settings.db_path)
         self.scan_lock = asyncio.Lock()
+        self.auto_scan_enabled: bool = settings.auto_scan_enabled
         self._plan_cache: dict[str, tuple[float, TradePlan]] = {}
+        self._last_notified: dict[str, float] = {}
         self._known_chats: set[int] = set()
-        self._bg_task: asyncio.Task[None] | None = None
+        self._tracker_task: asyncio.Task[None] | None = None
+        self._autoscan_task: asyncio.Task[None] | None = None
 
     def _is_authorized(self, update: Update) -> bool:
         allowed = self.settings.allowed_user_ids
@@ -121,9 +127,22 @@ class ScalpTelegramBot:
         return InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("🔄 Yenile", callback_data=f"refresh:{symbol}"),
+                    InlineKeyboardButton("✅ Onayla", callback_data=f"approve:{plan_key}"),
+                    InlineKeyboardButton("❌ Reddet", callback_data=f"reject:{plan_key}"),
+                ],
+                [
                     InlineKeyboardButton("📊 Grafik", callback_data=f"chart:{plan_key}"),
-                    InlineKeyboardButton("📌 Takibe Al", callback_data=f"track:{plan_key}"),
+                    InlineKeyboardButton("🔄 Yenile", callback_data=f"refresh:{symbol}"),
+                ],
+            ]
+        )
+
+    def _approved_keyboard(self, plan_key: str, sig_id: int) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📊 Grafik", callback_data=f"chart:{plan_key}"),
+                    InlineKeyboardButton("🛑 Pozisyonu Kapat", callback_data=f"close:{sig_id}"),
                 ]
             ]
         )
@@ -136,20 +155,50 @@ class ScalpTelegramBot:
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
             return
+        watch_str = "AÇIK (5d mum kapanışı)" if self.auto_scan_enabled else "KAPALI"
         msg = (
             "<b>Binance USDT-M Kaldıraçlı Scalp Analiz Botu</b>\n\n"
             "<b>Komutlar:</b>\n"
-            "• <code>/scan</code> — En yüksek hacimli ilk 30 pariteyi tarar\n"
+            "• <code>/scan</code> — En yüksek hacimli ilk 30 pariteyi manuel tarar\n"
             "• <code>/scan BTC</code> — Tek parite için derin MTF + türev analizi\n"
-            "• <code>/stats</code> — Takipteki sinyallerin kazanma oranı ve R performansı\n"
-            "• <code>/open</code> — Şu an açık olan takip sinyallerini listeler\n"
-            "• <code>/risk 1000 1.0</code> — Kasa (USDT) ve işlem başı risk (%) ayarlar\n"
-            "• <code>/help</code> — Yardım menüsü\n\n"
-            f"⚙️ <b>Aktif Risk:</b> Kasa ${self.settings.account_equity_usdt:,.0f} | "
-            f"Risk %{self.settings.risk_per_trade_pct:.2f} | Maks Kaldıraç {self.settings.max_leverage}x"
+            "• <code>/watch on|off</code> — Otomatik 5d taramayı açar/kapatır\n"
+            "• <code>/portfoy</code> — Kasa gidişatı, net kâr/zarar ($) ve dönem özeti\n"
+            "• <code>/open</code> — Şu an açık olan onaylı pozisyonları listeler\n"
+            "• <code>/close ID</code> — Açık pozisyonu anlık fiyattan manuel kapatır\n"
+            "• <code>/stats</code> — Kurulum bazlı başarı ve R istatistikleri\n"
+            "• <code>/risk 1000 1.0</code> — Başlangıç kasası (USDT) ve risk (%) ayarlar\n\n"
+            f"⚙️ <b>Aktif Ayarlar:</b> Başlangıç Kasası ${self.settings.account_equity_usdt:,.0f} | "
+            f"Risk %{self.settings.risk_per_trade_pct:.2f} | Maks Kaldıraç {self.settings.max_leverage}x | "
+            f"Oto-Tarama: <b>{watch_str}</b>"
         )
         if update.effective_message:
             await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+    async def cmd_watch(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update) or not update.effective_message:
+            return
+        args = [a.lower() for a in (context.args or [])]
+        if args:
+            if args[0] in ("on", "ac", "aç", "1", "true"):
+                self.auto_scan_enabled = True
+            elif args[0] in ("off", "kapat", "0", "false"):
+                self.auto_scan_enabled = False
+            else:
+                await update.effective_message.reply_text("Kullanım: <code>/watch on</code> veya <code>/watch off</code>", parse_mode=ParseMode.HTML)
+                return
+
+        now = time.time()
+        next_run = ((int(now) // 300) + 1) * 300 + 6
+        rem_sec = max(1, int(next_run - now))
+        mins, secs = divmod(rem_sec, 60)
+        state_tr = "🟢 AÇIK" if self.auto_scan_enabled else "🔴 KAPALI"
+        await update.effective_message.reply_text(
+            f"📡 <b>Otomatik 5d Tarama:</b> {state_tr}\n"
+            f"⏱️ Sonraki 5d mum kapanışı taramasına: <b>{mins} dk {secs} sn</b>\n"
+            f"🛡️ Soğuma süresi: {self.settings.auto_scan_cooldown_min} dk | "
+            f"Döngü başı maks bildirim: {self.settings.auto_scan_max_alerts_per_cycle}",
+            parse_mode=ParseMode.HTML,
+        )
 
     async def cmd_risk(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
@@ -254,13 +303,56 @@ class ScalpTelegramBot:
                 reply_markup=self._plan_keyboard(key, plan.symbol),
             )
 
+    async def cmd_portfolio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update) or not update.effective_message:
+            return
+        pf_sum = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+        pf_str = "∞" if math.isinf(pf_sum["profit_factor"]) else f"{pf_sum['profit_factor']:.2f}"
+        pnl_emoji = "📈" if pf_sum["realized_pnl_usdt"] >= 0 else "📉"
+
+        lines = [
+            f"{pnl_emoji} <b>Portföy Gidişatı & Performans</b>",
+            f"• Başlangıç Kasası: <b>${pf_sum['initial_equity']:,.2f}</b>",
+            f"• Güncel Kasa: <b>${pf_sum['current_equity']:,.2f}</b> "
+            f"(<b>{pf_sum['realized_pnl_usdt']:+,.2f}$</b> / <b>%{pf_sum['return_pct']:+.2f}</b>)",
+            f"• Bugünkü PnL: <b>{pf_sum['today_pnl_usdt']:+,.2f}$</b> ({pf_sum['today_r']:+.2f}R)",
+            f"• Açık Pozisyon: <b>{pf_sum['open_count']}</b> (Aktif Risk: ${pf_sum['open_risk_usdt']:,.2f})",
+            f"• Kapalı İşlem: <b>{pf_sum['closed_count']}</b> "
+            f"(Kazanç: {pf_sum['wins']} | Zarar: {pf_sum['losses']} | Reddedilen: {pf_sum['rejected_count']})",
+            f"• Kazanma Oranı: <b>%{pf_sum['win_rate']:.1f}</b> | Profit Factor: <b>{pf_str}</b>",
+            f"• Toplam Net R: <b>{pf_sum['total_r']:+.2f}R</b> | Ortalama: <b>{pf_sum['avg_r']:+.3f}R</b>",
+            f"• Maks Düşüş (DD): <b>-{pf_sum['max_drawdown_usdt']:,.2f}$</b> (-{pf_sum['max_drawdown_r']:.2f}R)",
+        ]
+
+        if pf_sum["by_setup"]:
+            lines.append("\n<b>Kurulum Dağılımı:</b>")
+            for setup_key, sb in pf_sum["by_setup"].items():
+                wr = (sb["wins"] / sb["total"] * 100.0) if sb["total"] else 0.0
+                name_tr = SETUP_NAMES_TR.get(setup_key, setup_key)
+                lines.append(
+                    f"  ↳ {html.escape(name_tr)}: {sb['total']} işlem | %{wr:.1f} | "
+                    f"{sb['total_r']:+.2f}R ({sb['pnl_usdt']:+.2f}$)"
+                )
+
+        if pf_sum["recent_trades"]:
+            lines.append("\n<b>Son Kapalı İşlemler:</b>")
+            for t in pf_sum["recent_trades"]:
+                st_tr = STATUS_LABELS_TR.get(t["status"], t["status"])
+                u_val = float(t.get("realized_usdt") or 0.0)
+                lines.append(
+                    f"  • #{t['id']} {html.escape(t['symbol'])} {t['direction']} → "
+                    f"{html.escape(st_tr)} (<b>{float(t['realized_r']):+.2f}R</b> / {u_val:+.2f}$)"
+                )
+
+        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
     async def cmd_stats(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.effective_message:
             return
         st = self.journal.get_stats()
         lines = [
-            "📊 <b>Canlı Sinyal Takip İstatistikleri</b>",
-            f"• Toplam Takip: <b>{st['total']}</b> (Açık: {st['open_count']} | Kapalı: {st['closed_count']})",
+            "📊 <b>Onaylı Sinyal İstatistikleri</b>",
+            f"• Toplam İşlem: <b>{st['total']}</b> (Açık: {st['open_count']} | Kapalı: {st['closed_count']})",
             f"• Kazanan / Kaybeden: <b>{st['wins']}</b> / <b>{st['losses']}</b>",
             f"• Kazanma Oranı: <b>%{st['win_rate']:.1f}</b>",
             f"• Toplam Net R: <b>{st['total_r']:+.2f}R</b> | Ortalama: <b>{st['avg_r']:+.3f}R</b>",
@@ -276,18 +368,49 @@ class ScalpTelegramBot:
             return
         rows = self.journal.get_open_signals()
         if not rows:
-            await update.effective_message.reply_text("Şu an takipte açık sinyal bulunmuyor.")
+            await update.effective_message.reply_text("Şu an portföyde açık pozisyon bulunmuyor.")
             return
-        lines = ["📌 <b>Takipteki Açık Sinyaller</b>"]
+        lines = ["📌 <b>Açık Pozisyonlar</b> (Manuel kapama: <code>/close ID</code>)"]
         for r in rows[:15]:
             st_tr = STATUS_LABELS_TR.get(r["status"], r["status"])
             p = lambda v: self.client.format_price(r["symbol"], float(v))
             lines.append(
-                f"• #{r['id']} <b>{html.escape(r['symbol'])}</b> {r['direction']} | "
+                f"• <b>#{r['id']}</b> {html.escape(r['symbol'])} {r['direction']} ({r['leverage']}x) | "
                 f"Giriş: <code>{p(r['entry'])}</code> | SL: <code>{p(r['sl'])}</code> | "
-                f"TP2: <code>{p(r['tp2'])}</code> | Durum: {html.escape(st_tr)}"
+                f"TP1: <code>{p(r['tp1'])}</code> | TP2: <code>{p(r['tp2'])}</code> | "
+                f"Durum: {html.escape(st_tr)}"
             )
         await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    async def cmd_close(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update) or not update.effective_message:
+            return
+        args = context.args or []
+        if len(args) != 1 or not args[0].isdigit():
+            await update.effective_message.reply_text("Kullanım: <code>/close 1</code>", parse_mode=ParseMode.HTML)
+            return
+        sig_id = int(args[0])
+        row = self.journal.get_signal_by_id(sig_id)
+        if not row or row["closed_at"] is not None or row.get("decision") != "APPROVED":
+            await update.effective_message.reply_text(f"#{sig_id} numaralı açık pozisyon bulunamadı.")
+            return
+        snap = await self.client.fetch_pair_snapshot(row["symbol"])
+        if not snap or snap.last_price <= 0:
+            await update.effective_message.reply_text("Anlık piyasa fiyatı alınamadı, tekrar deneyin.")
+            return
+        ev = self.journal.manual_close_signal(sig_id, snap.last_price)
+        if not ev:
+            await update.effective_message.reply_text("Pozisyon kapatılamadı.")
+            return
+        pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+        p = self.client.format_price(ev["symbol"], snap.last_price)
+        await update.effective_message.reply_text(
+            f"🛑 <b>Pozisyon Manuel Kapatıldı (#{sig_id})</b>\n"
+            f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']}) @ <code>{p}</code>\n"
+            f"• Sonuç: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
+            f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>",
+            parse_mode=ParseMode.HTML,
+        )
 
     async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.callback_query:
@@ -316,6 +439,33 @@ class ScalpTelegramBot:
             )
             return
 
+        if action == "close":
+            if not arg.isdigit():
+                return
+            sig_id = int(arg)
+            row = self.journal.get_signal_by_id(sig_id)
+            if not row or row["closed_at"] is not None:
+                if cq.message:
+                    await cq.message.reply_text(f"ℹ️ #{sig_id} numaralı pozisyon zaten kapalı.")
+                return
+            snap = await self.client.fetch_pair_snapshot(row["symbol"])
+            if not snap or snap.last_price <= 0:
+                if cq.message:
+                    await cq.message.reply_text("Anlık fiyat alınamadı, tekrar deneyin.")
+                return
+            ev = self.journal.manual_close_signal(sig_id, snap.last_price)
+            if ev and cq.message:
+                pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+                p = self.client.format_price(ev["symbol"], snap.last_price)
+                await cq.message.reply_text(
+                    f"🛑 <b>Pozisyon Manuel Kapatıldı (#{sig_id})</b>\n"
+                    f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']}) @ <code>{p}</code>\n"
+                    f"• Sonuç: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
+                    f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>",
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+
         cached = self._plan_cache.get(arg)
         if not cached:
             if cq.message:
@@ -323,18 +473,32 @@ class ScalpTelegramBot:
             return
         _, plan = cached
 
-        if action == "track":
-            if self.journal.has_recent_signal(plan.symbol, minutes=30):
+        if action in ("approve", "track"):
+            open_now = self.journal.get_open_signals()
+            if any(r["symbol"] == plan.symbol for r in open_now):
                 if cq.message:
-                    await cq.message.reply_text(f"ℹ️ {plan.symbol} son 30 dakika içinde zaten takibe alınmış.")
+                    await cq.message.reply_text(f"ℹ️ {plan.symbol} için zaten açık bir pozisyonunuz var.")
                 return
-            sig_id = self.journal.add_signal(plan)
-            if cq.message:
-                await cq.message.reply_text(
-                    f"📌 <b>{html.escape(plan.symbol)}</b> ({plan.direction}) takibe alındı (#{sig_id}). "
-                    "TP/SL gerçekleşmeleri otomatik bildirilecek.",
-                    parse_mode=ParseMode.HTML,
-                )
+            sig_id = self.journal.add_signal(plan, decision="APPROVED")
+            warn = ""
+            if len(open_now) >= self.settings.max_open_positions:
+                warn = f"\n⚠️ <i>Not: Açık pozisyon sayısı {len(open_now) + 1} oldu (önerilen maks: {self.settings.max_open_positions}).</i>"
+            card = format_signal_card_tr(plan, self.client.format_price)
+            await cq.edit_message_text(
+                f"{card}\n\n✅ <b>ONAYLANDI (#{sig_id})</b> — Portföye eklendi, TP/SL otomatik takip ediliyor.{warn}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._approved_keyboard(arg, sig_id),
+            )
+            return
+
+        if action == "reject":
+            self.journal.add_signal(plan, decision="REJECTED")
+            card = format_signal_card_tr(plan, self.client.format_price)
+            await cq.edit_message_text(
+                f"{card}\n\n❌ <b>REDDEDİLDİ</b> — {self.settings.auto_scan_cooldown_min} dk boyunca tekrar bildirilmeyecek.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
             return
 
         if action == "chart":
@@ -355,13 +519,17 @@ class ScalpTelegramBot:
                 events = await self.journal.evaluate_open_signals(
                     self.client, expiry_hours=self.settings.signal_expiry_hours
                 )
+                if not events:
+                    continue
+                pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
                 for ev in events:
                     st_tr = STATUS_LABELS_TR.get(ev["new_status"], ev["new_status"])
                     msg = (
-                        f"🔔 <b>Sinyal Güncellemesi (#{ev['id']})</b>\n"
+                        f"🔔 <b>Pozisyon Güncellemesi (#{ev['id']})</b>\n"
                         f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']})\n"
                         f"• Durum: <b>{html.escape(st_tr)}</b>\n"
-                        f"• Gerçekleşen Net R: <b>{ev['realized_r']:+.2f}R</b>"
+                        f"• Gerçekleşen: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
+                        f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>"
                     )
                     targets = self._known_chats or self.settings.allowed_user_ids
                     for chat_id in targets:
@@ -374,17 +542,79 @@ class ScalpTelegramBot:
             except Exception:
                 await asyncio.sleep(10)
 
+    async def _auto_scan_loop(self, app: Application) -> None:
+        while True:
+            try:
+                now = time.time()
+                next_run = ((int(now) // 300) + 1) * 300 + 6
+                await asyncio.sleep(max(5.0, next_run - now))
+
+                if not self.auto_scan_enabled:
+                    continue
+                targets = self._known_chats or self.settings.allowed_user_ids
+                if not targets or self.scan_lock.locked():
+                    continue
+
+                async with self.scan_lock:
+                    output = await scan_universe(self.client, self.settings)
+
+                if not output.plans:
+                    continue
+
+                cooldown_sec = self.settings.auto_scan_cooldown_min * 60
+                now_mono = time.monotonic()
+                pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+                loss_warn = ""
+                if pf["today_r"] <= -self.settings.daily_loss_limit_r:
+                    loss_warn = (
+                        f"\n⚠️ <i>Günlük zarar limiti uyarısı: Bugün {pf['today_r']:+.2f}R "
+                        f"({pf['today_pnl_usdt']:+.2f}$)</i>"
+                    )
+
+                sent = 0
+                for plan in output.plans:
+                    if sent >= self.settings.auto_scan_max_alerts_per_cycle:
+                        break
+                    last_ts = self._last_notified.get(plan.symbol, 0.0)
+                    if now_mono - last_ts < cooldown_sec:
+                        continue
+                    if self.journal.has_recent_signal(plan.symbol, minutes=self.settings.auto_scan_cooldown_min):
+                        continue
+
+                    self._last_notified[plan.symbol] = now_mono
+                    key = self._cache_plan(plan)
+                    card = format_signal_card_tr(plan, self.client.format_price)
+                    text = f"🔔 <b>OTOMATİK SCALP SİNYALİ</b>{loss_warn}\n\n{card}"
+                    kb = self._plan_keyboard(key, plan.symbol)
+                    for chat_id in targets:
+                        try:
+                            await app.bot.send_message(
+                                chat_id=chat_id,
+                                text=text,
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=kb,
+                            )
+                        except Exception:
+                            pass
+                    sent += 1
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                await asyncio.sleep(15)
+
     async def _post_init(self, app: Application) -> None:
         await self.client.connect()
-        self._bg_task = asyncio.create_task(self._tracker_loop(app))
+        self._tracker_task = asyncio.create_task(self._tracker_loop(app))
+        self._autoscan_task = asyncio.create_task(self._auto_scan_loop(app))
 
     async def _post_shutdown(self, app: Application) -> None:
-        if self._bg_task:
-            self._bg_task.cancel()
-            try:
-                await self._bg_task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._tracker_task, self._autoscan_task):
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         await self.client.close()
 
     def build_application(self) -> Application:
@@ -398,8 +628,11 @@ class ScalpTelegramBot:
         app.add_handler(CommandHandler("start", self.cmd_start))
         app.add_handler(CommandHandler("help", self.cmd_help))
         app.add_handler(CommandHandler("scan", self.cmd_scan))
+        app.add_handler(CommandHandler("watch", self.cmd_watch))
+        app.add_handler(CommandHandler(["portfoy", "portfolio"], self.cmd_portfolio))
         app.add_handler(CommandHandler("stats", self.cmd_stats))
         app.add_handler(CommandHandler("open", self.cmd_open))
+        app.add_handler(CommandHandler("close", self.cmd_close))
         app.add_handler(CommandHandler("risk", self.cmd_risk))
         app.add_handler(CallbackQueryHandler(self.on_callback))
         return app

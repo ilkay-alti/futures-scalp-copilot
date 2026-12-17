@@ -122,6 +122,11 @@ cp .env.example .env
 | `SIGNAL_EXPIRY_HOURS` | `12` | Takipteki açık sinyallerin zaman aşımı süresi (saat) |
 | `DB_PATH` | `data/signals.db` | SQLite sinyal günlüğü dosya yolu |
 | `OHLCV_CACHE_TTL_SEC` | `30` | OHLCV önbellek süresi (saniye) |
+| `AUTO_SCAN_ENABLED` | `true` | Her 5d mum kapanışında otomatik tarama başlatılsın mı |
+| `AUTO_SCAN_COOLDOWN_MIN` | `30` | Aynı parite için tekrar bildirim bekleme süresi (dk) |
+| `AUTO_SCAN_MAX_ALERTS_PER_CYCLE` | `3` | Tek tarama döngüsünde gönderilecek maksimum bildirim |
+| `MAX_OPEN_POSITIONS` | `3` | Onay sırasında uyarılacak maksimum açık pozisyon sayısı |
+| `DAILY_LOSS_LIMIT_R` | `3.0` | Günlük zarar uyarısı eşiği (R cinsinden) |
 
 ---
 
@@ -133,17 +138,21 @@ python3 -m src.main
 ```
 
 **Telegram Komutları:**
-- `/start` veya `/help` — Yardım menüsü ve aktif risk ayarlarını gösterir.
-- `/scan` — En yüksek hacimli ilk 30 USDT-M paritesini tarar; sinyal yoksa piyasada eşiğe yaklaşan 3 pariteyi özetler.
+- `/start` veya `/help` — Yardım menüsü ve aktif risk/oto-tarama ayarlarını gösterir.
+- `/scan` — En yüksek hacimli ilk 30 USDT-M paritesini manuel tarar; sinyal yoksa piyasada eşiğe yaklaşan 3 pariteyi özetler.
 - `/scan BTC` — Tek bir parite için derin MTF + türev analizi yapar ve sinyal yoksa eleme nedenlerini listeler.
-- `/stats` — Takibe alınmış sinyallerin kazanma oranı ve kurulum bazlı net R performansını gösterir.
-- `/open` — Takibinizdeki açık sinyalleri ve hedeflerini listeler.
-- `/risk 2500 1.0` — Kasa (`2500 USDT`) ve işlem başı risk (`%1.0`) ayarını anlık günceller.
+- `/watch on|off` — Her 5 dakikalık mum kapanışında çalışan otomatik taramayı açar/kapatır ve sonraki tarama süresini gösterir.
+- `/portfoy` — Başlangıç/güncel kasa ($), net kâr/zarar ($ ve %), günlük PnL, maks düşüş, kurulum dağılımı ve son işlemleri listeler.
+- `/open` — Portföyünüzdeki açık onaylı pozisyonları ve TP/SL hedeflerini listeler.
+- `/close ID` — Açık bir pozisyonu anlık piyasa fiyatından manuel kapatıp portföye işler.
+- `/stats` — Onaylı sinyallerin kazanma oranı ve kurulum bazlı net R performansını gösterir.
+- `/risk 2500 1.0` — Başlangıç kasası (`2500 USDT`) ve işlem başı risk (`%1.0`) ayarını anlık günceller.
 
 **Sinyal Kartı Satır İçi Butonları:**
-- `🔄 Yenile` — İlgili pariteyi güncel fiyat ve mumlarla yeniden değerlendirir.
+- `✅ Onayla` — İşlemi portföye ekler, 60 sn'lik takipçide TP1/TP2/TP3 ve SL gerçekleşmelerini anlık kasa güncellemesiyle bildirir.
+- `❌ Reddet` — Sinyali reddeder ve soğuma süresi (30 dk) boyunca aynı paritenin tekrar bildirilmesini engeller.
 - `📊 Grafik` — EMA20, VWAP ve etiketli Giriş/SL/TP1–TP3 seviyelerini içeren 5d/15d grafik gönderir.
-- `📌 Takibe Al` — Sinyali SQLite günlüğüne ekler ve 60 sn'lik arka plan takipçisiyle TP/SL durumlarını otomatik bildirir.
+- `🔄 Yenile` — İlgili pariteyi güncel fiyat ve mumlarla yeniden değerlendirir.
 
 ### 2. Komut Satırı (CLI) Tarama ve Backtest
 ```bash
