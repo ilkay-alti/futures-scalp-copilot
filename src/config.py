@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     enable_setup_c_breakout: bool = False
     enable_setup_d_crowded_squeeze: bool = True
     enable_setup_e_long_liq_flush: bool = True
-    enable_setup_f_oi_breakout: bool = True
+    enable_setup_f_oi_breakout: bool = False
     enable_rsi_heatmap_filter: bool = True
     rsi_heatmap_1h_min_pct: float = 60.0
     rsi_heatmap_15m_max_pct: float = 55.0

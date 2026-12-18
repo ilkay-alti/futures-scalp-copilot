@@ -179,6 +179,7 @@ def test_setups_d_e_f_bypass_session_and_build_1h_plan() -> None:
     df1h_f.loc[df1h_f.index[-2], "close"] = hi24 + 0.5
     df1h_f.loc[df1h_f.index[-2], "high"] = hi24 + 0.8
     df1h_f.loc[df1h_f.index[-2], "volume"] = 2500.0
+    assert Settings().enable_setup_f_oi_breakout is False
     res_f = evaluate_symbol_setup(
         "SOL/USDT:USDT",
         df5,
@@ -187,7 +188,7 @@ def test_setups_d_e_f_bypass_session_and_build_1h_plan() -> None:
         live_price=hi24 + 0.5,
         btc_regime=_neutral_btc(),
         deriv=DerivativesSnapshot(spread_pct=0.0002, oi_delta_1h_pct=2.2, taker_buy_sell_ratio_1h=1.25),
-        settings=settings,
+        settings=settings.model_copy(update={"enable_setup_f_oi_breakout": True}),
         drop_live_bar=True,
     )
     assert res_f.signal is not None and res_f.signal.setup_type == "OI_EXPANSION_BREAKOUT"

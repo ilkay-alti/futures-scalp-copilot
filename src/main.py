@@ -72,6 +72,8 @@ async def _run_backtest(
         updates["enable_setup_b_reversal"] = True
     elif setup_filter.upper() == "C":
         updates["enable_setup_c_breakout"] = True
+    elif setup_filter.upper() == "F":
+        updates["enable_setup_f_oi_breakout"] = True
     if no_session:
         updates["enable_session_filter"] = False
     if updates:

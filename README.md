@@ -58,11 +58,11 @@ CryptoMarketAnalist/
 | **A** — Güçlü Trend Geri Çekilmesi (`TREND_PULLBACK`) | `5d` | `07–16 UTC` | `1s` + `15d` tam EMA hizası (`ADX >= 22`), `5d` EMA20 dokunuşu + VWAP üstü/altı kapanış, **`1s Lider + 15d Dip` RSI Heatmap** (`1s >= %60` ve `15d <= %55`, SHORT simetrik) + BTC `1s/15d` uyumu. |
 | **D** — Sıkışmış Pozisyon Dönüşü (`CROWDED_SQUEEZE`) | `1s` | `7/24` | `1s RSI <= 34` (LONG) / `>= 66` (SHORT), `3s` coin-OI `>= +%2.5`, dönüş mumu ve `1s` Taker oranı onayı (`> 1.05` / `< 0.95`). |
 | **E** — Long Likidasyon Tepkisi (`LONG_LIQ_FLUSH`) | `1s` | `7/24` | **Yalnızca LONG.** `3s` düşüş `<= -%2.5`, `3s` coin-OI `<= -%2.5` ve hacim `>= 1.4x`. |
-| **F** — OI Destekli Kırılım (`OI_EXPANSION_BREAKOUT`) | `1s` | `7/24` | `24s` zirve/dip kırılımı, `1s` coin-OI `>= +%1.5`, hacim `>= 1.6x` ve Taker oranı (`>= 1.10` / `<= 0.909`). |
 
 ### Varsayılan Kapalı Kurulumlar (`.env` ile açılabilir)
 - **B** — `EXTREME_REVERSAL` (`15d`, `ENABLE_SETUP_B_REVERSAL=false`): `21–30` günlük testte negatif.
 - **C** — `MOMENTUM_BREAKOUT` (`5d`, `ENABLE_SETUP_C_BREAKOUT=false`): `20.1` günlük Taker testinde her iki yarıda negatif (`-1.98R`, `PF 0.84`).
+- **F** — `OI_EXPANSION_BREAKOUT` (`1s`, `ENABLE_SETUP_F_OI_BREAKOUT=false`): Tam `5m` bar-bar tekrar + canlı kapanış OI testinde `N=73`, `-1.04R` (`PF 0.97`, `DD %10.8`).
 
 ### Zorunlu Veto Kapıları
 - **Makas & Fonlama:** `spread <= %0.05`; LONG için `funding > +%0.05`, SHORT için `funding < -%0.05` engellenir.
@@ -105,7 +105,7 @@ Başlıca `.env` değişkenleri:
 | `ENABLE_RSI_HEATMAP_FILTER` | `true` | `A` için `1s Lider + 15d Dip` sert filtresi |
 | `RSI_HEATMAP_1H_MIN_PCT` / `RSI_HEATMAP_15M_MAX_PCT` | `60.0` / `55.0` | LONG ısı haritası yüzdelik eşikleri (SHORT simetrik) |
 | `ENABLE_SETUP_B_REVERSAL` / `ENABLE_SETUP_C_BREAKOUT` | `false` / `false` | Kapalı kurulum bayrakları |
-| `ENABLE_SETUP_D_CROWDED_SQUEEZE` / `ENABLE_SETUP_E_LONG_LIQ_FLUSH` / `ENABLE_SETUP_F_OI_BREAKOUT` | `true` | `1s` coin-OI kurulum bayrakları |
+| `ENABLE_SETUP_D_CROWDED_SQUEEZE` / `ENABLE_SETUP_E_LONG_LIQ_FLUSH` | `true` | Aktif `1s` coin-OI kurulum bayrakları (`F` varsayılan `false`) |
 | `ENABLE_LIQ_TRAP_PENALTY` / `LIQ_TRAP_PENALTY_PTS` | `false` / `15` | SL yakını likidasyon tuzağı puan cezası |
 | `ENABLE_LIQ_STREAM` | `true` | Canlı `!forceOrder@arr` WebSocket dinleyicisi |
 | `BINANCE_DEMO_API_KEY` / `BINANCE_DEMO_API_SECRET` | `""` | `demo.binance.com` (`Enable Futures`) anahtarları (yalnızca `demo-fapi.binance.com` kilitli) |

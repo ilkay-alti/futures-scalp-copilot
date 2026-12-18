@@ -711,7 +711,7 @@ class ScalpTelegramBot:
             f"• Çalışma süresi: <b>{up_h}s {up_m}dk</b>\n"
             f"• Evren: <b>İlk {self.settings.top_n_pairs}</b> (min ${self.settings.min_quote_volume_usdt/1e6:.0f}M hacim)\n"
             f"• Aktif kurulumlar: <b>{self._active_setups_label()}</b>\n"
-            f"• 5d Seans (<code>A</code>): <b>{self.settings.session_start_utc:02d}:00–{self.settings.session_end_utc:02d}:59 UTC</b> | 1s (<code>D/E/F</code>): <b>7/24</b>\n"
+            f"• 5d Seans (<code>A</code>): <b>{self.settings.session_start_utc:02d}:00–{self.settings.session_end_utc:02d}:59 UTC</b> | 1s OI: <b>7/24</b>\n"
             f"• Kasa / Risk: <b>${self.settings.account_equity_usdt:,.1f}</b> / <b>%{self.settings.risk_per_trade_pct:.2f}</b>\n"
             f"• Açık pozisyon: <b>Demo {demo_cnt}/{self.settings.max_open_positions}</b> | Kağıt {paper_cnt} (yön maks {self.settings.max_same_direction_positions})\n"
             f"• Canlı Liq WS: {ws_tr} | Heatmap önbellek: {hm_tr}\n"
