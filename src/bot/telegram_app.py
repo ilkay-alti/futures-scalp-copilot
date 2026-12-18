@@ -1066,7 +1066,7 @@ class ScalpTelegramBot:
                         self._notified_1h_bars[(plan.symbol, plan.setup_type)] = plan.signal_bar_ts
                         self._save_notified_1h_bars()
                     key = self._cache_plan(plan)
-                    card = format_signal_card_tr(plan, self.client.format_price)
+                    card = format_signal_card_tr(plan, self.client.format_price, self.client.format_amount)
                     text = f"🔔 <b>OTOMATİK SCALP SİNYALİ</b>{loss_warn}\n\n{card}"
                     kb = self._plan_keyboard(key, plan.symbol)
                     for chat_id in targets:
