@@ -248,3 +248,62 @@ def test_simulate_portfolio_equity_correlation_cap() -> None:
     sim2 = simulate_portfolio_equity([BacktestReport("OV", 300, overlap)], initial_equity=100.0, risk_pct=10.0, max_open=3, max_same_dir=2)
     # Trade 1 risk=10 -> +20; Trade 2 overlaps so risk ALSO=10 -> +20 (eq=140); Trade 3 opens after both exit so risk=14 -> +14 -> final=154.0
     assert round(sim2["final_equity"], 2) == 154.00
+
+
+def test_journal_kv_settings_and_1h_expiry_bar_limit(tmp_path: Path) -> None:
+    import asyncio
+    from src.risk.planner import TradePlan
+
+    j = SignalJournal(db_path=str(tmp_path / "j.db"))
+    assert j.get_setting("account_equity_usdt") is None
+    j.set_setting("account_equity_usdt", "100.0")
+    j.set_setting("risk_per_trade_pct", "1.0")
+    assert j.get_setting("account_equity_usdt") == "100.0"
+    assert j.get_setting("risk_per_trade_pct") == "1.0"
+    j.set_setting("risk_per_trade_pct", "1.5")
+    assert j.get_setting("risk_per_trade_pct") == "1.5"
+
+    # 1h setup (D) open for 15h must NOT expire under expiry_hours_1h=24 (even though 5m expiry=12h)
+    created = datetime.now(timezone.utc) - timedelta(hours=15)
+    plan_1h = TradePlan(
+        symbol="SOL/USDT:USDT",
+        direction="LONG",
+        setup_type="CROWDED_SQUEEZE",
+        setup_name_tr="Sıkışmış Pozisyon Dönüşü (1s)",
+        signal_tf="1h",
+        score=82,
+        entry_price=100.0,
+        entry_zone_low=99.8,
+        entry_zone_high=100.2,
+        stop_loss=96.0,
+        sl_after_tp1=98.6,
+        sl_pct=0.04,
+        tp1=104.8,
+        tp2=107.2,
+        tp3=110.4,
+        net_rr_tp1=1.1,
+        net_rr_tp2=1.7,
+        net_rr_tp3=2.5,
+        round_trip_cost_pct=0.0013,
+        recommended_leverage=5,
+        risk_usdt=1.0,
+        notional_usdt=24.0,
+        margin_usdt=4.8,
+    )
+    j.add_signal(plan_1h, created_at=created, decision="APPROVED")
+
+    seen_limits: list[int] = []
+
+    class _FakeClient:
+        async def fetch_ohlcv_df(self, symbol: str, tf: str, limit: int = 200, use_cache: bool = True) -> pd.DataFrame:
+            seen_limits.append(limit)
+            idx = pd.date_range(created - timedelta(minutes=10), periods=limit, freq="5min", tz="UTC")
+            return pd.DataFrame(
+                {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.2, "volume": 100.0},
+                index=idx,
+            )
+
+    events = asyncio.run(j.evaluate_open_signals(_FakeClient(), expiry_hours=12, expiry_hours_1h=24))
+    assert seen_limits and seen_limits[0] >= 300
+    assert events == []
+    assert len(j.get_open_signals()) == 1

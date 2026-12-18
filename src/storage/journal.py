@@ -56,6 +56,26 @@ class SignalJournal:
                 conn.execute("ALTER TABLE signals ADD COLUMN decision TEXT NOT NULL DEFAULT 'APPROVED'")
             if "realized_usdt" not in cols:
                 conn.execute("ALTER TABLE signals ADD COLUMN realized_usdt REAL NOT NULL DEFAULT 0.0")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kv_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+
+    def get_setting(self, key: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM kv_settings WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
 
     def add_signal(
         self,
@@ -307,24 +327,45 @@ class SignalJournal:
             "closed": True,
         }
 
-    async def evaluate_open_signals(self, client: Any, expiry_hours: int = 12) -> list[dict[str, Any]]:
+    async def evaluate_open_signals(
+        self,
+        client: Any,
+        expiry_hours: int = 12,
+        expiry_hours_1h: int = 24,
+    ) -> list[dict[str, Any]]:
         open_rows = self.get_open_signals()
         if not open_rows:
             return []
+        oi_1h_setups = {"CROWDED_SQUEEZE", "LONG_LIQ_FLUSH", "OI_EXPANSION_BREAKOUT"}
+        row_expiries: list[tuple[dict[str, Any], int]] = []
+        max_exp = max(1, expiry_hours)
+        for row in open_rows:
+            try:
+                meta = json.loads(row.get("meta_json") or "{}")
+            except Exception:
+                meta = {}
+            tf = str(meta.get("signal_tf") or ("1h" if row.get("setup_type") in oi_1h_setups else "5m"))
+            exp = expiry_hours_1h if tf == "1h" else expiry_hours
+            row_expiries.append((row, exp))
+            if exp > max_exp:
+                max_exp = exp
+
+        # Fetch enough 5m bars to replay from OPEN across the full expiry window (+2h buffer)
+        bar_limit = min(1000, max(200, int(max_exp * 12) + 24))
         events: list[dict[str, Any]] = []
         symbols = {r["symbol"] for r in open_rows}
         bars_by_sym: dict[str, pd.DataFrame] = {}
         for sym in symbols:
             try:
-                bars_by_sym[sym] = await client.fetch_ohlcv_df(sym, "5m", limit=200, use_cache=False)
+                bars_by_sym[sym] = await client.fetch_ohlcv_df(sym, "5m", limit=bar_limit, use_cache=False)
             except Exception:
                 continue
 
-        for row in open_rows:
+        for row, exp in row_expiries:
             df = bars_by_sym.get(row["symbol"])
             if df is None or df.empty:
                 continue
-            ev = self.evaluate_signal_with_bars(row, df, expiry_hours=expiry_hours)
+            ev = self.evaluate_signal_with_bars(row, df, expiry_hours=exp)
             if ev is not None:
                 events.append(ev)
         return events

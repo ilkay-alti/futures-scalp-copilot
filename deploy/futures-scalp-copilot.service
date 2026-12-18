@@ -1,0 +1,16 @@
+[Unit]
+Description=Futures Scalp Copilot Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/AntigravityProjects/CryptoMarketAnalist
+Environment=PYTHONUNBUFFERED=1
+Environment=TOP_N_PAIRS=60
+ExecStart=/usr/bin/python3 -u -m src.main
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

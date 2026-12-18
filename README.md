@@ -1,18 +1,17 @@
 # Futures Scalp Copilot (`CryptoMarketAnalist`)
 
-Binance USDT-M Sürekli Vadeli İşlemler (Perpetual Futures) piyasası için geliştirilmiş; çoklu zaman dilimi (MTF) teknik analiz, türev veri skorlaması, volatilite tabanlı risk/kaldıraç planlama, zero-lookahead geriye dönük test (backtest), SQLite canlı sinyal takibi ve **Türkçe Telegram botu** içeren modüler scalp analiz sistemidir.
+Binance USDT-M Sürekli Vadeli İşlemler (Perpetual Futures) piyasası için geliştirilmiş; **sıfır API maliyetli** 3 aşamalı evren tarayıcı (`Top 60`), `1s/15d` cross-sectional **RSI Isı Haritası**, **coin-bazlı Open Interest (`sumOpenInterest`) + Taker akışı** kurulumları, yerel tahmini likidasyon kümesi + canlı `!forceOrder@arr` WebSocket akışı, ATR tabanlı risk/kaldıraç planlama, SQLite canlı sinyal/portföy günlüğü ve **Türkçe Telegram botu** içeren analiz sistemidir.
 
 ---
 
 ## Temel Özellikler
 
-- **3 Aşamalı Asenkron Tarayıcı:**
-  1. **Aşama 1 (Toplu Keşif):** 3 REST çağrısı ile aktif USDT-M paritelerini (stabil coin bazlı çiftler hariç) 24s hacme göre sıralar, ilk 30 paritenin anlık fonlama oranı (funding rate) ve bid/ask makası (spread) bilgisini alır.
-  2. **Aşama 2 (MTF Mum Analizi):** `asyncio.Semaphore(8)` ve 30 sn TTL önbelleği ile 5d, 15d ve 1s verilerini çeker. Repainting önlemek için tüm indikatörler yalnızca **kapanmış mumlar** (`iloc[:-1]`) üzerinden hesaplanır.
-  3. **Aşama 3 (Türev Zenginleştirme):** Kısa listeye giren adaylar için 15d/1s Açık Pozisyon (OI) değişimi ve ilk 20 kademe emir defteri dengesizliğini (orderbook imbalance) hesaplayarak 0–100 arası güven skoru üretir.
-- **BTC Rejim ve Şok Filtresi:** Her taramada önce `BTC/USDT:USDT` (`5m`/`15m`) incelenir. BTC'de `> 1.5x ATR` sert düşüş şoku varken altcoin LONG, sert yükseliş şoku varken altcoin SHORT sinyalleri otomatik engellenir.
-- **Zero-Lookahead Backtester:** 15d ve 1s mumları kapanış zaman damgalarıyla (`close_ts <= 5m_close_ts`) hizalanır; komisyon + kayma düşülerek H1 (ilk yarı) ve H2 (out-of-sample ikinci yarı) dönem tutarlılığı raporlanır.
-- **Canlı Sinyal Takipçisi & Grafikler:** Telegram üzerinden takibe alınan sinyaller 60 sn'de bir kontrol edilir; TP1, TP2, TP3 ve Stop gerçekleşmeleri otomatik bildirilir. Karanlık tema candlestick grafikleri sağ eksende SL/Giriş/TP etiketleriyle üretilir.
+- **Hızlı 3 Aşamalı Asenkron Tarayıcı (`Top 60`, `~$20M+` hacim):**
+  1. **Aşama 1 (Toplu Keşif):** 3 REST çağrısı ile aktif USDT-M paritelerini (stabil coin bazlı çiftler hariç) 24s hacme göre sıralar; `TOP_N_PAIRS=60` ve `MIN_QUOTE_VOLUME_USDT=20M` alt sınırıyla fonlama oranı ve spread bilgisini alır.
+  2. **Aşama 2 (RSI Heatmap & Seçici 5d):** `asyncio.Semaphore(10)` ve 30 sn TTL önbelleği ile tüm paritelerin `1s`/`15d` kapanmış mumlarını (`iloc[:-1]`) çekip `1s/15d` **RSI14 yüzdelik sıra matrisini** çıkarır. `5d` mumları yalnızca `1s/15d` trend + RSI Heatmap veya `1s` OI ön koşulunu geçen adaylar için çekilir (~%80 daha az REST çağrısı).
+  3. **Aşama 3 (Türev & Likidasyon Zenginleştirme):** Kısa listeye giren adaylar için **coin-bazlı `sumOpenInterest`** (`15d/1s/3s`), `takerlongshortRatio` (`1s`), ilk 20 kademe emir defteri dengesizliği ve hacim-ağırlıklı kovalanmış yerel likidasyon kümesi (`10x/25x/50x`) hesaplanır.
+- **Canlı Likidasyon Akışı:** Arka planda anahtarsız `wss://fstream.binance.com/ws/!forceOrder@arr` WebSocket akışını dinleyerek son 15 dk / 1 sa gerçekleşen LONG/SHORT likidasyonlarını kartlarda ve `/heatmap` çıktısında gösterir.
+- **Canlı Takip & Kalıcı Ayarlar:** Onaylanan sinyaller 60 sn'de bir `OPEN` durumundan itibaren idempotent olarak tekrar oynatılır (`5d` kurulumlar `12s`, `1s` kurulumlar `24s` zaman aşımı, `312` `5m` bar). `/risk` ayarları SQLite `kv_settings` tablosunda kalıcı tutulur.
 
 ---
 
@@ -20,69 +19,65 @@ Binance USDT-M Sürekli Vadeli İşlemler (Perpetual Futures) piyasası için ge
 
 ```text
 CryptoMarketAnalist/
-├── pyproject.toml                  # Proje ve pytest yapılandırması
-├── .env.example                    # Örnek ortam değişkenleri
+├── pyproject.toml                          # Proje ve pytest yapılandırması
+├── .env.example                            # Örnek ortam değişkenleri
+├── deploy/
+│   └── futures-scalp-copilot.service       # Örnek systemd --user servis dosyası
 ├── src/
-│   ├── config.py                   # Pydantic tabanlı yapılandırma (Settings)
-│   ├── main.py                     # CLI (--scan-once, --backtest) ve Telegram bot giriş noktası
+│   ├── config.py                           # Pydantic tabanlı yapılandırma (Settings)
+│   ├── main.py                             # CLI (--scan-once, --backtest) ve Telegram bot girişi
 │   ├── exchange/
-│   │   └── binance_client.py       # Asenkron CCXT Binance USDT-M istemcisi ve sayfalama
+│   │   └── binance_client.py               # Asenkron CCXT Binance USDT-M istemcisi (coin-OI + taker)
 │   ├── analysis/
-│   │   ├── indicators.py           # EMA, Wilder RSI/ATR/ADX, UTC Session VWAP, BB-Z, Donchian
-│   │   ├── scorer.py               # BTC şok filtresi, Kurulum A/B/C ve 0-100 puanlama
-│   │   └── scanner.py              # 3 aşamalı evren tarayıcı ve tek parite tanılama
+│   │   ├── indicators.py                   # EMA, Wilder RSI/ATR/ADX, UTC VWAP, BB-Z, Donchian
+│   │   ├── market_map.py                   # RSI heatmap, yerel likidasyon haritası ve canlı WS takipçi
+│   │   ├── scorer.py                       # BTC şok/makro filtresi, Kurulum A–F ve 0–100 puanlama
+│   │   └── scanner.py                      # 3 aşamalı tarayıcı, heatmap üretici ve tek parite analizi
 │   ├── risk/
-│   │   └── planner.py              # ATR stop, kademeli TP1-TP3, net R:R ve güvenli kaldıraç hesabı
+│   │   └── planner.py                      # ATR stop, adaptif TP1–TP3, net R:R ve güvenli kaldıraç
 │   ├── backtest/
-│   │   └── runner.py               # Vektörel ön filtreli zero-lookahead backtest motoru
+│   │   └── runner.py                       # Zero-lookahead backtest motoru ve portföy simülatörü
 │   ├── storage/
-│   │   └── journal.py              # SQLite sinyal günlüğü ve idempotent TP/SL durum takibi
+│   │   └── journal.py                      # SQLite sinyal günlüğü, 12s/24s takipçi ve kv_settings
 │   └── bot/
-│       ├── chart.py                # mplfinance tabanlı 5d/15d sinyal grafiği oluşturucu
-│       └── telegram_app.py         # Türkçe Telegram komutları, satır içi butonlar ve takip döngüsü
+│       ├── chart.py                        # mplfinance 5d/15d/1s grafik (Liq Tuzak/Hedef dahil)
+│       └── telegram_app.py                 # Türkçe Telegram komutları, /heatmap ve oto-tarama
 └── tests/
-    ├── test_analysis_and_risk.py   # Kurulum A/B/C, veto, risk planı ve grafik testleri
-    └── test_backtest_and_journal.py# İdempotent günlük ve zero-lookahead backtest testleri
+    ├── test_analysis_and_risk.py           # Kurulum A/B/C, veto ve risk planı testleri
+    ├── test_backtest_and_journal.py        # İdempotent günlük, 1s expiry, kv_settings ve backtest
+    └── test_market_map_and_oi.py           # RSI heatmap, liq haritası, WS takipçi ve D/E/F testleri
 ```
 
 ---
 
 ## Strateji Kurulumları ve Filtreler
 
-### Kurulum A — Güçlü Trend Geri Çekilmesi (`TREND_PULLBACK`, 5d)
-- **Trend Uyumu:** 1s (`close > ema50 > ema200`) ve 15d (`close > ema20 > ema50 > ema200`, `ADX >= 22`) aynı yönde hizalı (SHORT için simetrik tersi).
-- **Tetikleyici:** 5d mum fitili EMA20 bölgesine dokunup yönlü gövdeyle EMA20 ve VWAP üstünde (SHORT için altında) kapanır; RSI `42–62` (`38–58` SHORT), hacim `>= 1.2x` ortalama.
+### Aktif Kurulumlar
+| Kurulum | TF | Çalışma Penceresi | Özet Kural |
+| :--- | :---: | :---: | :--- |
+| **A** — Güçlü Trend Geri Çekilmesi (`TREND_PULLBACK`) | `5d` | `07–16 UTC` | `1s` + `15d` tam EMA hizası (`ADX >= 22`), `5d` EMA20 dokunuşu + VWAP üstü/altı kapanış, **`1s Lider + 15d Dip` RSI Heatmap** (`1s >= %60` ve `15d <= %55`, SHORT simetrik) + BTC `1s/15d` uyumu. |
+| **D** — Sıkışmış Pozisyon Dönüşü (`CROWDED_SQUEEZE`) | `1s` | `7/24` | `1s RSI <= 34` (LONG) / `>= 66` (SHORT), `3s` coin-OI `>= +%2.5`, dönüş mumu ve `1s` Taker oranı onayı (`> 1.05` / `< 0.95`). |
+| **E** — Long Likidasyon Tepkisi (`LONG_LIQ_FLUSH`) | `1s` | `7/24` | **Yalnızca LONG.** `3s` düşüş `<= -%2.5`, `3s` coin-OI `<= -%2.5` ve hacim `>= 1.4x`. |
+| **F** — OI Destekli Kırılım (`OI_EXPANSION_BREAKOUT`) | `1s` | `7/24` | `24s` zirve/dip kırılımı, `1s` coin-OI `>= +%1.5`, hacim `>= 1.6x` ve Taker oranı (`>= 1.10` / `<= 0.909`). |
 
-### Kurulum B — Aşırı Uzama Dönüşü (`EXTREME_REVERSAL`, 15d — Varsayılan Kapalı)
-- **Durum:** `ENABLE_SETUP_B_REVERSAL=false` (30 günlük stres testinde tüm haftalarda eksi yazdığı için varsayılan olarak kapalıdır; `.env` üzerinden açılabilir).
-- **Rejim Şartı:** `1s ADX <= 32` (kontrolsüz tek yönlü trend dışındaki ortalamaya dönüş fırsatları).
-- **Tetikleyici:** Bir önceki 15d mumda `|BB-Z| >= 2.2` ve RSI uç bölgesi (`<= 28` LONG / `>= 72` SHORT) sonrası mevcut 15d mumda VWAP'tan `>= 1.5x ATR` sapma ile ters yönde kapanış ve `>= 1.4x` hacim.
+### Varsayılan Kapalı Kurulumlar (`.env` ile açılabilir)
+- **B** — `EXTREME_REVERSAL` (`15d`, `ENABLE_SETUP_B_REVERSAL=false`): `21–30` günlük testte negatif.
+- **C** — `MOMENTUM_BREAKOUT` (`5d`, `ENABLE_SETUP_C_BREAKOUT=false`): `20.1` günlük Taker testinde her iki yarıda negatif (`-1.98R`, `PF 0.84`).
 
-### Kurulum C — Momentum Kırılımı (`MOMENTUM_BREAKOUT`, 5d)
-- **Trend Şartı:** 1s (`close > ema50 > ema200`) ve 15d (`close > ema50 > ema200`, `ADX >= 20`) tam yönlü hizalanma.
-- **Tetikleyici:** 5d kapanışın önceki 20 barlık Donchian kanalını kırması, hacmin `>= 1.5x` olması ve RSI'ın `55–75` (LONG) / `25–45` (SHORT) bandında kalması.
-
-### Zorunlu Veto Kapıları & Puanlama (0–100)
-- **BTC 1s Makro Trend & 15d Veto:** `REQUIRE_BTC_1H_TREND=true` ile trend kurulumlarında `LONG` için BTC 1s makro yükseliş, `SHORT` için BTC 1s makro düşüş şartı aranır; ters BTC 15d eğiliminde altcoin sinyali engellenir.
-- **VWAP Sıfırlama & Seans Filtresi:** `00:00–01:59 UTC` (VWAP günlük reset) kapalıdır (`BLOCK_VWAP_RESET_HOURS=true`); varsayılan yüksek likidite penceresi `07:00–16:59 UTC` (`TR 10:00–19:59`, `ENABLE_SESSION_FILTER=true`) olarak uygulanır.
-- **Makas (Spread) Limiti:** `spread <= %0.05` (`MAX_SPREAD_PCT`).
-- **Fonlama Oranı Vetosu:** LONG için `funding > +%0.05`, SHORT için `funding < -%0.05` engellenir.
-- **Yönlü Giriş Kayması (Drift):** Lehe geri çekilmelere izin verilir; sinyal yönünde `> 0.55x ATR` kaçan veya stop yönüne `> 0.85x ATR` kayan işlemler elenir.
-- **Puan Dağılımı:** Kurulum & MTF Yapısı (`45`) + Momentum/Hacim (`20`) + Türev Veri (`20`: OI 15d değişimi, L2 emir defteri dengesi, nötr fonlama) + BTC Uyumu (`15`).
+### Zorunlu Veto Kapıları
+- **Makas & Fonlama:** `spread <= %0.05`; LONG için `funding > +%0.05`, SHORT için `funding < -%0.05` engellenir.
+- **BTC Şok & Trend:** `> 1.5x ATR` ters şoklar `A/D/F`'yi engeller (`E` tasfiye tepkisi olduğu için uyarı ile izin verilir). `A` ayrıca `BTC 1s` makro ve `15d` yön uyumuna tabidir.
+- **VWAP Sıfırlama & Seans (`5d/15d`):** `00:00–01:59 UTC` VWAP reset ve `07:00–16:59 UTC` dışı yalnızca `5d/15d` kurulumlarını kapatır; `1s` `D/E/F` `7/24` aktiftir.
+- **Likidasyon Haritası:** `SL` yakınındaki (`0.3–1.5× SL`) tahmini yoğun küme kartta `⚠️ SL Likidasyon Tuzağı` ve grafikte kesikli çizgi olarak gösterilir (`ENABLE_LIQ_TRAP_PENALTY=false`; `true` yapılırsa `-15` puan düşer).
 
 ---
 
 ## Risk, Çıkış ve Kaldıraç Matematiği
 
-- **Stop Loss Mesafesi:**
-  - `TREND_PULLBACK` ve `MOMENTUM_BREAKOUT` (5d): `2.0 × ATR_5m`
-  - `EXTREME_REVERSAL` (15d): `1.8 × ATR_15m`
-  - Stop yüzdesi `%0.65 – %3.50` aralığında ve gidiş-dönüş maliyetinin (`2 × taker_fee + slippage`) stoba oranı `<= %30` olmalıdır.
-- **Kademeli Kâr Al ve İzleyen Stop:**
-  - **5d Kurulumlar:** `TP1 = 1.2R`, `TP2 = 2.0R`, `TP3 = 3.0R`
-  - **15d Kurulum:** `TP1 = 1.0R`, `TP2 = 1.5R`, `TP3 = 2.2R`
-  - **Çıkış Planı:** **%40 TP1** (stop `-0.35R` seviyesine çekilir) → **%40 TP2** (stop komisyon dahil başabaş `BE` seviyesine çekilir) → **%20 TP3**.
-- **Güvenli İzole Kaldıraç:** `min(MAX_LEVERAGE, floor(1 / (sl_pct × 2.2)))` formülü ile likidasyon mesafesi stopun en az `~2.2` katı uzağında tutulur. Tek işlem teminatı kasanın `%50`'sini aşarsa pozisyon otomatik ölçeklenir.
+- **Stop Mesafesi:** `A` → `2.0 × ATR_5m` (`%0.65–%3.50`); `D/E/F` → `2.0 × ATR_1h` (`%0.65–%6.50`). Gidiş-dönüş maliyetinin (`2 × taker_fee + slippage`) stoba oranı `<= %30`.
+- **Hedefler:** `A/F` → `TP1 1.2R / TP2 2.0R / TP3 3.0R`; `D/E` → `TP1 1.2R / TP2 1.8R / TP3 2.6R`.
+- **Adaptif Parçalama:** Borsa `min_notional` sınırına göre otomatik `%40/%40/%20`, `%50/%50` veya `%100 TP2`. `TP1` sonrası stop `-0.35R`, `TP2` sonrası komisyon dahil başabaş (`BE`) çekilir.
+- **Güvenli İzole Kaldıraç:** `min(MAX_LEVERAGE, floor(1 / (sl_pct × 2.2)))` (teminat tavanı kasanın `%50`'si).
 
 ---
 
@@ -94,110 +89,67 @@ CryptoMarketAnalist/
 git clone https://github.com/ilkay-alti/futures-scalp-copilot.git
 cd futures-scalp-copilot
 pip3 install -e .
-# veya doğrudan bağımlılıklar:
-pip3 install ccxt python-telegram-bot pydantic-settings mplfinance pytest
-```
-
-Ortam dosyasını oluşturun:
-
-```bash
 cp .env.example .env
 ```
 
-`.env` değişkenleri:
+Başlıca `.env` değişkenleri:
 
 | Değişken | Varsayılan | Açıklama |
 | :--- | :--- | :--- |
-| `TELEGRAM_BOT_TOKEN` | `""` | `@BotFather` üzerinden alınan Telegram bot token'ı |
-| `TELEGRAM_ALLOWED_USER_IDS` | `""` | Virgülle ayrılmış izinli Telegram kullanıcı ID'leri (boşsa herkese açık) |
-| `TOP_N_PAIRS` | `30` | `/scan` ile taranacak en hacimli USDT-M parite sayısı |
-| `ACCOUNT_EQUITY_USDT` | `1000.0` | Pozisyon boyutu hesabı için toplam kasa (USDT) |
-| `RISK_PER_TRADE_PCT` | `1.0` | İşlem başı maksimum risk yüzdesi (%) |
-| `MAX_LEVERAGE` | `20` | Önerilecek maksimum izole kaldıraç tavanı |
-| `TAKER_FEE_PCT` | `0.0005` | Tek yön piyasa emri komisyonu (`0.0005` = `%0.05`) |
-| `SLIPPAGE_PCT` | `0.0003` | Tahmini gidiş-dönüş kayma payı (`%0.03`) |
-| `MIN_SL_PCT` / `MAX_SL_PCT` | `0.0065` / `0.035` | İzin verilen minimum ve maksimum stop mesafesi oranı |
-| `MIN_NET_RR_TP2` | `1.25` | Komisyon sonrası TP2 için minimum net R:R eşiği |
-| `MAX_FEE_TO_SL_RATIO` | `0.30` | Komisyon+kayma maliyetinin stop mesafesine maksimum oranı |
-| `MAX_SPREAD_PCT` | `0.0005` | İzin verilen maksimum bid/ask makası (`%0.05`) |
-| `MIN_ADX_15M` | `20.0` | Kırılım kurulumu için minimum 15d ADX eşiği |
-| `MIN_SIGNAL_SCORE` | `72` | Sinyal üretimi için minimum 0–100 skor eşiği |
-| `SIGNAL_EXPIRY_HOURS` | `12` | Takipteki açık sinyallerin zaman aşımı süresi (saat) |
-| `DB_PATH` | `data/signals.db` | SQLite sinyal günlüğü dosya yolu |
-| `OHLCV_CACHE_TTL_SEC` | `30` | OHLCV önbellek süresi (saniye) |
-| `AUTO_SCAN_ENABLED` | `true` | Her 5d mum kapanışında otomatik tarama başlatılsın mı |
-| `AUTO_SCAN_COOLDOWN_MIN` | `30` | Aynı parite için tekrar bildirim bekleme süresi (dk) |
-| `AUTO_SCAN_MAX_ALERTS_PER_CYCLE` | `3` | Tek tarama döngüsünde gönderilecek maksimum bildirim |
-| `MAX_OPEN_POSITIONS` | `3` | Onay sırasında uyarılacak maksimum açık pozisyon sayısı |
-| `MAX_SAME_DIRECTION_POSITIONS` | `2` | Aynı yönde izin verilen maksimum açık pozisyon sayısı |
-| `DAILY_LOSS_LIMIT_R` | `3.0` | Günlük zarar uyarısı eşiği (R cinsinden) |
-| `ENABLE_SETUP_B_REVERSAL` | `false` | Kurulum B (15d Aşırı Uzama Dönüşü) aktif edilsin mi |
-| `REQUIRE_BTC_1H_TREND` | `true` | Trend kurulumlarında BTC 1s makro trend uyumu zorunlu mu |
-| `BLOCK_VWAP_RESET_HOURS` | `true` | `00:00–01:59 UTC` VWAP sıfırlama saatleri engellensin mi |
-| `ENABLE_SESSION_FILTER` | `true` | Yalnızca yüksek likidite seansında sinyal üretilsin mi |
-| `SESSION_START_UTC` / `SESSION_END_UTC` | `7` / `16` | Aktif UTC seans saat aralığı (`07:00–16:59 UTC`) |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_ALLOWED_USER_IDS` | `""` | Bot token'ı ve izinli kullanıcı ID'leri (virgüllü) |
+| `TOP_N_PAIRS` / `MIN_QUOTE_VOLUME_USDT` | `60` / `20000000` | Taranacak maksimum parite ve 24s hacim alt sınırı |
+| `ACCOUNT_EQUITY_USDT` / `RISK_PER_TRADE_PCT` | `1000.0` / `1.0` | Varsayılan kasa ve risk (`/risk` ile SQLite'ta kalıcı) |
+| `TAKER_FEE_PCT` / `SLIPPAGE_PCT` | `0.0005` / `0.0003` | Tek yön taker komisyonu ve kayma payı |
+| `MIN_SL_PCT` / `MAX_SL_PCT` / `MAX_SL_PCT_1H` | `0.0065` / `0.035` / `0.065` | `5d` ve `1s` stop mesafesi sınırları |
+| `SIGNAL_EXPIRY_HOURS` / `SIGNAL_EXPIRY_HOURS_1H` | `12` / `24` | Canlı takipçi zaman aşımı (saat) |
+| `ENABLE_RSI_HEATMAP_FILTER` | `true` | `A` için `1s Lider + 15d Dip` sert filtresi |
+| `RSI_HEATMAP_1H_MIN_PCT` / `RSI_HEATMAP_15M_MAX_PCT` | `60.0` / `55.0` | LONG ısı haritası yüzdelik eşikleri (SHORT simetrik) |
+| `ENABLE_SETUP_B_REVERSAL` / `ENABLE_SETUP_C_BREAKOUT` | `false` / `false` | Kapalı kurulum bayrakları |
+| `ENABLE_SETUP_D_CROWDED_SQUEEZE` / `ENABLE_SETUP_E_LONG_LIQ_FLUSH` / `ENABLE_SETUP_F_OI_BREAKOUT` | `true` | `1s` coin-OI kurulum bayrakları |
+| `ENABLE_LIQ_TRAP_PENALTY` / `LIQ_TRAP_PENALTY_PTS` | `false` / `15` | SL yakını likidasyon tuzağı puan cezası |
+| `ENABLE_LIQ_STREAM` | `true` | Canlı `!forceOrder@arr` WebSocket dinleyicisi |
 
 ---
 
 ## Kullanım
 
-### 1. Telegram Botunu Başlatma
 ```bash
-python3 -m src.main
-```
+# Telegram botunu başlatma
+python3 -u -m src.main
 
-**Telegram Komutları:**
-- `/start` veya `/help` — Yardım menüsü ve aktif risk/oto-tarama ayarlarını gösterir.
-- `/scan` — En yüksek hacimli ilk 30 USDT-M paritesini manuel tarar; sinyal yoksa piyasada eşiğe yaklaşan 3 pariteyi özetler.
-- `/scan BTC` — Tek bir parite için derin MTF + türev analizi yapar ve sinyal yoksa eleme nedenlerini listeler.
-- `/watch on|off` — Her 5 dakikalık mum kapanışında çalışan otomatik taramayı açar/kapatır ve sonraki tarama süresini gösterir.
-- `/portfoy` — Başlangıç/güncel kasa ($), net kâr/zarar ($ ve %), günlük PnL, maks düşüş, kurulum dağılımı ve son işlemleri listeler.
-- `/open` — Portföyünüzdeki açık onaylı pozisyonları ve TP/SL hedeflerini listeler.
-- `/close ID` — Açık bir pozisyonu anlık piyasa fiyatından manuel kapatıp portföye işler.
-- `/stats` — Onaylı sinyallerin kazanma oranı ve kurulum bazlı net R performansını gösterir.
-- `/clear` (veya `/temizle`) — Sohbetteki son bot mesajlarını temizler.
-- `/risk 100 2.0` — Başlangıç kasası (`100 USDT`) ve işlem başı risk (`%2.0`) ayarını anlık günceller.
-
-**Sinyal Kartı Satır İçi Butonları:**
-- `⚡ Binance'te Aç` — İlgili paritenin Binance Futures sayfasını doğrudan açar.
-- `✅ Onayla` — İşlemi portföye ekler, 60 sn'lik takipçide TP1/TP2/TP3 ve SL gerçekleşmelerini anlık kasa güncellemesiyle bildirir.
-- `❌ Reddet` — Sinyali reddeder ve soğuma süresi (30 dk) boyunca aynı paritenin tekrar bildirilmesini engeller.
-- `📊 Grafik` — EMA20, VWAP ve etiketli Giriş/SL/TP1–TP3 seviyelerini içeren 5d/15d grafik gönderir.
-- `🔄 Yenile` — İlgili pariteyi güncel fiyat ve mumlarla yeniden değerlendirir.
-
-### 2. Komut Satırı (CLI) Tarama ve Backtest
-```bash
-# Tek seferlik canlı 30 parite taraması
+# Tek seferlik CLI tarama / tek parite
 python3 -m src.main --scan-once
-
-# Tek parite canlı tarama
 python3 -m src.main --scan-once --symbol BTC
 
-# 8 büyük paritede 30 günlük (8.640 × 5d bar) $100 kasa simülasyonu (Standart Taker)
-python3 -m src.main --backtest --symbols BTC,ETH,SOL,BNB,XRP,DOGE,AVAX,LINK --bars 8640 --equity 100 --risk 2.0
+# systemd --user ile sürekli çalıştırma
+mkdir -p ~/.config/systemd/user
+cp deploy/futures-scalp-copilot.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now futures-scalp-copilot
+journalctl --user -u futures-scalp-copilot -f
 
-# Limit / Maker (%0.02 komisyon) ile 30 günlük backtest
-python3 -m src.main --backtest --symbols BTC,ETH,SOL,BNB,XRP,DOGE,AVAX,LINK --bars 8640 --equity 100 --risk 2.0 --maker
-
-# Birim testleri çalıştırma
+# Birim testleri
 pytest -q
 ```
 
+**Telegram Komutları:** `/scan` (ve `/scan BTC`), `/heatmap` (`/isi`), `/portfoy`, `/open`, `/close ID`, `/watch on|off`, `/risk 100 1.0`, `/stats`, `/clear` (`/temizle`), `/help`.
+
 ---
 
-## 30 Günlük Backtest Özeti (`8.640` × 5d Bar, 8 Parite, `$100` Kasa, `%2` Risk, Maks 3 Açık / 2 Aynı Yön)
+## Backtest Özeti (`20.1 Gün`, `Top 60`, `$100` Kasa, Maks 3 Açık / 2 Aynı Yön)
 
-`BTC, ETH, SOL, BNB, XRP, DOGE, AVAX, LINK` üzerinde alınan gözlemlenen sonuçlar (`A + C`, `1h` hiza + `BTC 1h` makro):
+`2026-11-27` – `2026-12-18 UTC` (`Binance 1h OI 500` bar penceresi, `5m` bar-bar tekrar, gerçek coin-OI/taker/fonlama):
 
-| Maliyet / Mod | İşlem (Tüm) | Net R (Tüm) | `$100` Simülasyon (`Max Açık: 3`) | Maks Düşüş (DD) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Standart Taker (`%0.13`, `min_sl=%0.65`, Seans `07–16 UTC`)** | `92` | **`+2.66R`** | **`$103.80` (`+%3.80`)** | `-%9.3` |
-| **Limit / Maker (`%0.05`, `min_sl=%0.40`, Seans `07–16 UTC`)** | `161` | **`+9.13R`** | **`$119.52` (`+%19.52`)** | `-%15.6` |
-| **Limit / Maker (`%0.05`, `min_sl=%0.40`, Seans Filtresi Kapalı)** | `295` | **`+18.38R`** | **`$143.33` (`+%43.33`)** | `-%21.8` |
-| **Sıfır Komisyon Brüt Kenar (`%0.00`, Seans Filtresi Kapalı)** | `295` | `+40.02R` | `$181.89` (`+%81.89`) | `-%18.3` |
+| Mod (`A+C+D+E+F` Birleşik) | Risk | İşlem | WR | PF | Net R (`H1 / H2`) | Kasa (`$100` →) | Maks DD |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Taker (`%0.13`, `min_sl %0.65`)** | `%1.0` | `60` | `%56.7` | `1.50` | `+12.27R` (`+3.9 / +8.4`) | **`$112.59` (`+%12.6`)** | `%4.5` |
+| **Taker (`%0.13`, `min_sl %0.65`)** | `%2.0` | `60` | `%56.7` | `1.50` | `+12.27R` (`+3.9 / +8.4`) | **`$125.77` (`+%25.8`)** | `%8.8` |
+| **Maker (`%0.045`, `min_sl %0.45`)** | `%1.0` | `62` | `%59.7` | `1.85` | `+20.01R` (`+8.6 / +11.4`) | **`$121.57` (`+%21.6`)** | `%4.5` |
+| **Maker (`%0.045`, `min_sl %0.45`)** | `%2.0` | `62` | `%59.7` | `1.85` | `+20.01R` (`+8.6 / +11.4`) | **`$146.41` (`+%46.4`)** | `%8.8` |
+
+*Not: Bu test eşiklerin seçildiği pencereyle örtüşür (in-sample) ve bugünkü Top 60 hacmini kullanır; `Setup C` bu testte Taker'da `-1.98R` verdiği için sonrasında varsayılan kapatılmıştır.*
 
 ---
 
 ## Sorumluluk Reddi
 
-Bu yazılım yalnızca **teknik analiz, karar destek ve istatistiksel test** amaçlıdır; doğrudan otomatik emir iletmez ve yatırım tavsiyesi niteliği taşımaz. Kaldıraçlı kripto vadeli işlemler yüksek sermaye kaybı riski içerir. Gerçek sermaye kullanmadan önce sonuçları `/scan` + `Onayla` ile kağıt üzerinde (paper-trading) doğrulamanız önerilir.
+Bu yazılım yalnızca **teknik analiz, karar destek ve istatistiksel test** amaçlıdır; otomatik emir iletmez ve yatırım tavsiyesi değildir. Kaldıraçlı kripto vadeli işlemler yüksek sermaye kaybı riski taşır.

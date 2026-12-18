@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import html
 import math
 import time
 import uuid
-from typing import Callable
+from typing import Any, Callable
 
 from telegram import (
     BotCommand,
@@ -71,6 +72,11 @@ def _fmt_qty(qty: float) -> str:
     if qty >= 1:
         return f"{qty:.3f}"
     return f"{qty:.5f}"
+
+
+def _log(msg: str) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts} UTC] {msg}", flush=True)
 
 
 def _fmt_tf_tr(tf: str) -> str:
@@ -185,6 +191,7 @@ class ScalpTelegramBot:
         self.settings = settings
         self.client = BinanceFuturesClient(cache_ttl_sec=settings.ohlcv_cache_ttl_sec)
         self.journal = SignalJournal(db_path=settings.db_path)
+        self._load_persisted_risk()
         self.scan_lock = asyncio.Lock()
         self.auto_scan_enabled: bool = settings.auto_scan_enabled
         self._plan_cache: dict[str, tuple[float, TradePlan]] = {}
@@ -196,6 +203,21 @@ class ScalpTelegramBot:
         self._chat_msg_ids: dict[int, set[int]] = {}
         self._tracker_task: asyncio.Task[None] | None = None
         self._autoscan_task: asyncio.Task[None] | None = None
+
+    def _load_persisted_risk(self) -> None:
+        try:
+            eq_raw = self.journal.get_setting("account_equity_usdt")
+            rk_raw = self.journal.get_setting("risk_per_trade_pct")
+            if eq_raw is not None:
+                eq = float(eq_raw)
+                if eq > 0:
+                    self.settings.account_equity_usdt = eq
+            if rk_raw is not None:
+                rk = float(rk_raw)
+                if 0.1 <= rk <= 10.0:
+                    self.settings.risk_per_trade_pct = rk
+        except Exception as exc:
+            _log(f"Kayıtlı risk ayarı okunamadı: {exc}")
 
     def _get_fresh_heatmap(self, max_age_sec: float = 300.0) -> RsiHeatmap | None:
         if self._heatmap_cache is None:
@@ -209,6 +231,11 @@ class ScalpTelegramBot:
         if len(bucket) > 200:
             trimmed = sorted(bucket)[-200:]
             self._chat_msg_ids[chat_id] = set(trimmed)
+
+    async def _reply(self, target_msg: Any, text: str, **kwargs: Any) -> Any:
+        sent = await target_msg.reply_text(text, **kwargs)
+        self._remember_msg(sent.chat_id, sent.message_id)
+        return sent
 
     def _is_authorized(self, update: Update) -> bool:
         allowed = self.settings.allowed_user_ids
@@ -224,6 +251,8 @@ class ScalpTelegramBot:
             return False
         if update.effective_chat:
             self._known_chats.add(update.effective_chat.id)
+            if update.effective_message:
+                self._remember_msg(update.effective_chat.id, update.effective_message.message_id)
         return True
 
     def _cache_plan(self, plan: TradePlan) -> str:
@@ -306,7 +335,8 @@ class ScalpTelegramBot:
             f"Oto-Tarama: <b>{watch_str}</b>"
         )
         if update.effective_message:
-            await update.effective_message.reply_text(
+            await self._reply(
+                update.effective_message,
                 msg,
                 parse_mode=ParseMode.HTML,
                 reply_markup=self._main_reply_keyboard(),
@@ -378,8 +408,9 @@ class ScalpTelegramBot:
             if self.scan_lock.locked():
                 await update.effective_message.reply_text("⏳ Halihazırda bir tarama sürüyor, birazdan tekrar deneyin.")
                 return
-            status_msg = await update.effective_message.reply_text(
-                f"🔥 İlk {self.settings.top_n_pairs} parite için 1s/15d RSI ısı haritası hazırlanıyor..."
+            status_msg = await self._reply(
+                update.effective_message,
+                f"🔥 İlk {self.settings.top_n_pairs} parite için 1s/15d RSI ısı haritası hazırlanıyor...",
             )
             async with self.scan_lock:
                 hm, btc_reg, total = await build_market_heatmap(self.client, self.settings)
@@ -419,7 +450,7 @@ class ScalpTelegramBot:
         if status_msg is not None:
             await status_msg.edit_text(text, parse_mode=ParseMode.HTML)
         else:
-            await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
+            await self._reply(update.effective_message, text, parse_mode=ParseMode.HTML)
 
     async def cmd_watch(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.effective_message:
@@ -470,9 +501,12 @@ class ScalpTelegramBot:
 
         self.settings.account_equity_usdt = equity
         self.settings.risk_per_trade_pct = risk_pct
+        self.journal.set_setting("account_equity_usdt", str(equity))
+        self.journal.set_setting("risk_per_trade_pct", str(risk_pct))
         if update.effective_message:
-            await update.effective_message.reply_text(
-                f"✅ Risk ayarları güncellendi: Kasa <b>${equity:,.1f}</b> | İşlem Riski <b>%{risk_pct:.2f}</b>",
+            await self._reply(
+                update.effective_message,
+                f"✅ Risk ayarları güncellendi ve kalıcı kaydedildi: Kasa <b>${equity:,.1f}</b> | İşlem Riski <b>%{risk_pct:.2f}</b>",
                 parse_mode=ParseMode.HTML,
             )
 
@@ -482,7 +516,8 @@ class ScalpTelegramBot:
 
         if context.args:
             query = context.args[0]
-            status_msg = await update.effective_message.reply_text(
+            status_msg = await self._reply(
+                update.effective_message,
                 f"🔍 <b>{html.escape(query.upper())}</b> analiz ediliyor...",
                 parse_mode=ParseMode.HTML,
             )
@@ -518,8 +553,9 @@ class ScalpTelegramBot:
             await update.effective_message.reply_text("⏳ Halihazırda bir tarama sürüyor, lütfen tamamlanmasını bekleyin.")
             return
 
-        status_msg = await update.effective_message.reply_text(
-            f"🔍 İlk {self.settings.top_n_pairs} USDT-M paritesi taranıyor... 0/{self.settings.top_n_pairs}"
+        status_msg = await self._reply(
+            update.effective_message,
+            f"🔍 İlk {self.settings.top_n_pairs} USDT-M paritesi taranıyor... 0/{self.settings.top_n_pairs}",
         )
 
         async def _progress(done: int, total: int) -> None:
@@ -562,7 +598,8 @@ class ScalpTelegramBot:
         for plan in output.plans[:5]:
             key = self._cache_plan(plan)
             card = format_signal_card_tr(plan, self.client.format_price)
-            await update.effective_message.reply_text(
+            await self._reply(
+                update.effective_message,
                 card,
                 parse_mode=ParseMode.HTML,
                 reply_markup=self._plan_keyboard(key, plan.symbol),
@@ -609,7 +646,7 @@ class ScalpTelegramBot:
                     f"{html.escape(st_tr)} (<b>{float(t['realized_r']):+.2f}R</b> / {u_val:+.2f}$)"
                 )
 
-        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        await self._reply(update.effective_message, "\n".join(lines), parse_mode=ParseMode.HTML)
 
     async def cmd_stats(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.effective_message:
@@ -626,7 +663,7 @@ class ScalpTelegramBot:
             wr = (sb["wins"] / sb["total"] * 100.0) if sb["total"] else 0.0
             name_tr = SETUP_NAMES_TR.get(setup_key, setup_key)
             lines.append(f"  ↳ {html.escape(name_tr)}: {sb['total']} işlem | %{wr:.1f} | {sb['total_r']:+.2f}R")
-        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        await self._reply(update.effective_message, "\n".join(lines), parse_mode=ParseMode.HTML)
 
     async def cmd_open(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.effective_message:
@@ -645,7 +682,7 @@ class ScalpTelegramBot:
                 f"TP1: <code>{p(r['tp1'])}</code> | TP2: <code>{p(r['tp2'])}</code> | "
                 f"Durum: {html.escape(st_tr)}"
             )
-        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        await self._reply(update.effective_message, "\n".join(lines), parse_mode=ParseMode.HTML)
 
     async def cmd_close(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.effective_message:
@@ -784,20 +821,24 @@ class ScalpTelegramBot:
             df_chart = await self.client.fetch_ohlcv_df(plan.symbol, tf, limit=120)
             buf = render_signal_chart(df_chart, plan)
             if cq.message:
-                await cq.message.reply_photo(
+                sent_photo = await cq.message.reply_photo(
                     photo=buf,
                     caption=f"📊 {plan.symbol} {tf_tr} Grafik ({plan.direction} | Skor: {plan.score}/100)",
                 )
+                self._remember_msg(sent_photo.chat_id, sent_photo.message_id)
 
     async def _tracker_loop(self, app: Application) -> None:
         while True:
             try:
                 await asyncio.sleep(60)
                 events = await self.journal.evaluate_open_signals(
-                    self.client, expiry_hours=self.settings.signal_expiry_hours
+                    self.client,
+                    expiry_hours=self.settings.signal_expiry_hours,
+                    expiry_hours_1h=self.settings.signal_expiry_hours_1h,
                 )
                 if not events:
                     continue
+                _log(f"Takipçi: {len(events)} pozisyon güncellemesi")
                 pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
                 for ev in events:
                     st_tr = STATUS_LABELS_TR.get(ev["new_status"], ev["new_status"])
@@ -811,12 +852,14 @@ class ScalpTelegramBot:
                     targets = self._known_chats or self.settings.allowed_user_ids
                     for chat_id in targets:
                         try:
-                            await app.bot.send_message(chat_id=chat_id, text=msg, parse_mode=ParseMode.HTML)
-                        except Exception:
-                            pass
+                            sent_m = await app.bot.send_message(chat_id=chat_id, text=msg, parse_mode=ParseMode.HTML)
+                            self._remember_msg(chat_id, sent_m.message_id)
+                        except Exception as exc:
+                            _log(f"Takipçi mesaj hatası ({chat_id}): {exc}")
             except asyncio.CancelledError:
                 break
-            except Exception:
+            except Exception as exc:
+                _log(f"Takipçi döngüsü hatası: {exc}")
                 await asyncio.sleep(10)
 
     async def _auto_scan_loop(self, app: Application) -> None:
@@ -832,12 +875,14 @@ class ScalpTelegramBot:
                 if not targets or self.scan_lock.locked():
                     continue
 
+                t_scan = time.monotonic()
                 async with self.scan_lock:
                     output = await scan_universe(
                         self.client,
                         self.settings,
                         liq_tracker=self.liq_tracker if self.settings.enable_liq_stream else None,
                     )
+                scan_dt = time.monotonic() - t_scan
                 if output.heatmap is not None and output.heatmap.total_pairs > 0:
                     self._heatmap_cache = (
                         time.monotonic(),
@@ -847,6 +892,10 @@ class ScalpTelegramBot:
                     )
 
                 if not output.plans:
+                    _log(
+                        f"Oto-tarama: {output.scanned_count} parite | 0 sinyal | "
+                        f"{scan_dt:.1f}s | liq_ws={self.liq_tracker.connected}"
+                    )
                     continue
 
                 cooldown_sec = self.settings.auto_scan_cooldown_min * 60
@@ -885,18 +934,24 @@ class ScalpTelegramBot:
                     kb = self._plan_keyboard(key, plan.symbol)
                     for chat_id in targets:
                         try:
-                            await app.bot.send_message(
+                            sent_m = await app.bot.send_message(
                                 chat_id=chat_id,
                                 text=text,
                                 parse_mode=ParseMode.HTML,
                                 reply_markup=kb,
                             )
-                        except Exception:
-                            pass
+                            self._remember_msg(chat_id, sent_m.message_id)
+                        except Exception as exc:
+                            _log(f"Sinyal mesaj hatası ({chat_id}): {exc}")
                     sent += 1
+                _log(
+                    f"Oto-tarama: {output.scanned_count} parite | {len(output.plans)} aday | "
+                    f"{sent} gönderildi | {scan_dt:.1f}s | liq_ws={self.liq_tracker.connected}"
+                )
             except asyncio.CancelledError:
                 break
-            except Exception:
+            except Exception as exc:
+                _log(f"Oto-tarama döngüsü hatası: {exc}")
                 await asyncio.sleep(15)
 
     async def _post_init(self, app: Application) -> None:
@@ -904,12 +959,17 @@ class ScalpTelegramBot:
         try:
             await app.bot.set_my_commands(BOT_COMMANDS)
             await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
-        except Exception:
-            pass
+        except Exception as exc:
+            _log(f"Komut menüsü güncellenemedi: {exc}")
         if self.settings.enable_liq_stream:
             self.liq_tracker.start()
         self._tracker_task = asyncio.create_task(self._tracker_loop(app))
         self._autoscan_task = asyncio.create_task(self._auto_scan_loop(app))
+        _log(
+            f"Bot hazır | top_n={self.settings.top_n_pairs} | "
+            f"kasa=${self.settings.account_equity_usdt:,.1f} | "
+            f"risk=%{self.settings.risk_per_trade_pct:.2f} | liq_stream={self.settings.enable_liq_stream}"
+        )
 
     async def _post_shutdown(self, app: Application) -> None:
         await self.liq_tracker.stop()
