@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     auto_scan_enabled: bool = True
     auto_scan_cooldown_min: int = 30
     auto_scan_max_alerts_per_cycle: int = 3
-    max_open_positions: int = 3
+    max_open_positions: int = 4
     max_same_direction_positions: int = 2
     daily_loss_limit_r: float = 3.0
 

@@ -307,14 +307,15 @@ class ScalpTelegramBot:
 
     async def _execute_demo_entry(self, plan: TradePlan) -> tuple[int | None, DemoOrderReceipt | None, str]:
         """Enforces portfolio caps + circuit breaker, then executes plan on Binance Demo."""
-        open_now = self.journal.get_open_signals()
-        if any(r["symbol"] == plan.symbol for r in open_now):
-            return None, None, f"{plan.symbol} için zaten açık bir pozisyon var."
-        if len(open_now) >= self.settings.max_open_positions:
-            return None, None, f"Maks açık pozisyon kotası dolu ({len(open_now)}/{self.settings.max_open_positions})."
-        same_dir = sum(1 for r in open_now if r["direction"] == plan.direction)
+        open_all = self.journal.get_open_signals()
+        demo_open = [r for r in open_all if self.journal.get_signal_meta(r).get("demo")]
+        if any(r["symbol"] == plan.symbol for r in demo_open):
+            return None, None, f"{plan.symbol} için zaten açık bir demo pozisyon var."
+        if len(demo_open) >= self.settings.max_open_positions:
+            return None, None, f"Maks açık demo pozisyon kotası dolu ({len(demo_open)}/{self.settings.max_open_positions})."
+        same_dir = sum(1 for r in demo_open if r["direction"] == plan.direction)
         if same_dir >= self.settings.max_same_direction_positions:
-            return None, None, f"Aynı yön ({plan.direction}) kotası dolu ({same_dir}/{self.settings.max_same_direction_positions})."
+            return None, None, f"Aynı yön demo ({plan.direction}) kotası dolu ({same_dir}/{self.settings.max_same_direction_positions})."
         pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
         if pf["today_r"] <= -self.settings.daily_loss_limit_r:
             return None, None, f"Günlük zarar devre kesicisi aktif (Bugün {pf['today_r']:+.2f}R <= -{self.settings.daily_loss_limit_r:.1f}R)."
@@ -640,7 +641,9 @@ class ScalpTelegramBot:
         if self._heatmap_cache is not None:
             age = int(time.monotonic() - self._heatmap_cache[0])
             hm_tr = f"{self._heatmap_cache[1].total_pairs} parite ({age} sn önce)"
-        open_cnt = len(self.journal.get_open_signals())
+        open_all = self.journal.get_open_signals()
+        demo_cnt = sum(1 for r in open_all if self.journal.get_signal_meta(r).get("demo"))
+        paper_cnt = len(open_all) - demo_cnt
         await self._reply(
             update.effective_message,
             "🩺 <b>Bot Sistem Durumu</b>\n"
@@ -649,7 +652,7 @@ class ScalpTelegramBot:
             f"• Aktif kurulumlar: <b>{self._active_setups_label()}</b>\n"
             f"• 5d Seans (<code>A</code>): <b>{self.settings.session_start_utc:02d}:00–{self.settings.session_end_utc:02d}:59 UTC</b> | 1s (<code>D/E/F</code>): <b>7/24</b>\n"
             f"• Kasa / Risk: <b>${self.settings.account_equity_usdt:,.1f}</b> / <b>%{self.settings.risk_per_trade_pct:.2f}</b>\n"
-            f"• Açık pozisyon: <b>{open_cnt}</b> / {self.settings.max_open_positions}\n"
+            f"• Açık pozisyon: <b>Demo {demo_cnt}/{self.settings.max_open_positions}</b> | Kağıt {paper_cnt} (yön maks {self.settings.max_same_direction_positions})\n"
             f"• Canlı Liq WS: {ws_tr} | Heatmap önbellek: {hm_tr}\n"
             f"• Demo Yürütme: <b>{html.escape(self._demo_status_label())}</b>\n"
             f"• Son oto-tarama: {html.escape(self._last_scan_summary)}",
@@ -709,11 +712,15 @@ class ScalpTelegramBot:
 
         pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
         cb_tr = "🔴 TETİKLENDİ" if pf["today_r"] <= -self.settings.daily_loss_limit_r else "🟢 Normal"
+        d_open = [r for r in self.journal.get_open_signals() if self.journal.get_signal_meta(r).get("demo")]
+        d_long = sum(1 for r in d_open if r["direction"] == "LONG")
+        d_short = sum(1 for r in d_open if r["direction"] == "SHORT")
         lines = [
             f"🧪 <b>Binance Demo Hesabı</b> ({html.escape(self._demo_status_label())})",
             f"• Uç nokta: <code>demo-fapi.binance.com</code> (mainnet kilitli)",
             f"• Toplam USDT: <b>${snap.usdt_total:,.2f}</b> | Serbest: <b>${snap.usdt_free:,.2f}</b>",
             f"• Boyutlandırma kasası: <b>${self.settings.account_equity_usdt:,.1f}</b> (Risk: <b>%{self.settings.risk_per_trade_pct:.2f}</b>)",
+            f"• Demo kota: <b>{len(d_open)}/{self.settings.max_open_positions}</b> (LONG <b>{d_long}/{self.settings.max_same_direction_positions}</b> | SHORT <b>{d_short}/{self.settings.max_same_direction_positions}</b>)",
             f"• Açık emir: {snap.open_orders_count} normal | {snap.open_trigger_orders_count} SL/TP",
             f"• Devre kesici (Bugün {pf['today_r']:+.2f}R / -{self.settings.daily_loss_limit_r:.1f}R): {cb_tr}",
         ]
@@ -1396,7 +1403,11 @@ class ScalpTelegramBot:
 
                 cooldown_sec = self.settings.auto_scan_cooldown_min * 60
                 now_mono = time.monotonic()
-                open_symbols = {r["symbol"] for r in self.journal.get_open_signals()}
+                open_rows = self.journal.get_open_signals()
+                if self._demo_ready(require_auto=True):
+                    open_symbols = {r["symbol"] for r in open_rows if self.journal.get_signal_meta(r).get("demo")}
+                else:
+                    open_symbols = {r["symbol"] for r in open_rows}
                 pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
                 loss_warn = ""
                 if pf["today_r"] <= -self.settings.daily_loss_limit_r:
