@@ -221,8 +221,18 @@ class BinanceDemoExecutor:
         info = tk.get("info") if isinstance(tk.get("info"), dict) else {}
         return float(tk.get("mark") or info.get("markPrice") or tk.get("last") or 0.0)
 
-    async def _get_position_size(self, symbol: str) -> tuple[float, str]:
-        """Returns (abs_contracts, 'LONG'|'SHORT'|''). Caller holds self._lock."""
+    def supported_symbols(self) -> set[str]:
+        """Returns active USDT-M perp symbols on Demo (empty if markets not yet loaded)."""
+        if not self._markets_loaded or not self.exchange.markets:
+            return set()
+        return {
+            sym
+            for sym, m in self.exchange.markets.items()
+            if m.get("swap") and m.get("quote") == "USDT" and m.get("active")
+        }
+
+    async def _get_position_info(self, symbol: str) -> tuple[float, str, float, int]:
+        """Returns (abs_contracts, 'LONG'|'SHORT'|'', entry_price, leverage). Caller holds self._lock."""
         positions = await self.exchange.fetch_positions([symbol])
         for pos in positions:
             if pos.get("symbol") != symbol:
@@ -230,13 +240,22 @@ class BinanceDemoExecutor:
             contracts = abs(float(pos.get("contracts") or 0.0))
             if contracts <= 0:
                 continue
+            info = pos.get("info") if isinstance(pos.get("info"), dict) else {}
             side_raw = str(pos.get("side") or "").lower()
             direction = "LONG" if side_raw == "long" else ("SHORT" if side_raw == "short" else "")
             if not direction:
-                amt = float((pos.get("info") or {}).get("positionAmt") or 0.0)
+                amt = float(info.get("positionAmt") or 0.0)
                 direction = "LONG" if amt > 0 else "SHORT"
-            return contracts, direction
-        return 0.0, ""
+            entry_px = float(pos.get("entryPrice") or info.get("entryPrice") or 0.0)
+            lev_raw = pos.get("leverage") or info.get("leverage") or 1
+            lev = max(1, int(float(lev_raw)))
+            return contracts, direction, entry_px, lev
+        return 0.0, "", 0.0, 1
+
+    async def _get_position_size(self, symbol: str) -> tuple[float, str]:
+        """Returns (abs_contracts, 'LONG'|'SHORT'|''). Caller holds self._lock."""
+        qty, direction, _, _ = await self._get_position_info(symbol)
+        return qty, direction
 
     async def _cancel_symbol_orders_unlocked(self, symbol: str) -> int:
         cancelled = 0
@@ -251,13 +270,102 @@ class BinanceDemoExecutor:
                 pass
         return cancelled
 
-    async def cancel_symbol_orders(self, symbol: str) -> int:
+    async def cancel_symbol_orders(self, symbol: str, only_if_flat: bool = False) -> int:
+        """Cancels open regular & trigger orders. When only_if_flat=True, refuses if a position is still open."""
         self._assert_demo_only()
         async with self._lock:
             if not self._markets_loaded:
                 await self.exchange.load_markets()
                 self._markets_loaded = True
+            if only_if_flat:
+                qty, _ = await self._get_position_size(symbol)
+                if qty > 0:
+                    return 0
             return await self._cancel_symbol_orders_unlocked(symbol)
+
+    async def fetch_symbol_open_trigger_orders(self, symbol: str) -> list[dict[str, Any]]:
+        self._assert_demo_only()
+        async with self._lock:
+            if not self._markets_loaded:
+                await self.exchange.load_markets()
+                self._markets_loaded = True
+            try:
+                res = await self.exchange.fetch_open_orders(symbol, params={"trigger": True})
+                return res if isinstance(res, list) else []
+            except Exception:
+                return []
+
+    async def ensure_stop_loss(
+        self,
+        symbol: str,
+        direction: str,
+        sl_price: float,
+        qty: float,
+        client_tag: str = "slr",
+    ) -> tuple[bool, str, float, str]:
+        """Re-attaches a missing server-side STOP_MARKET if an open position has no valid SL."""
+        try:
+            self._assert_demo_only()
+        except Exception as exc:
+            return False, "", 0.0, self._safe_err(exc)
+        async with self._lock:
+            try:
+                if not self._markets_loaded:
+                    await self.exchange.load_markets()
+                    self._markets_loaded = True
+                live_qty, live_dir = await self._get_position_size(symbol)
+                if live_qty <= 0:
+                    return False, "", 0.0, "Açık pozisyon bulunamadı."
+                use_dir = live_dir or direction
+                cur_mark = await self._get_mark_price(symbol)
+                if cur_mark > 0:
+                    valid = (sl_price < cur_mark) if use_dir == "LONG" else (sl_price > cur_mark)
+                    if not valid:
+                        return False, "", 0.0, f"SL ({sl_price}) anlık mark ({cur_mark}) tersinde."
+                sl_id, placed_px, err = await self._place_stop_loss_unlocked(
+                    symbol, use_dir, sl_price, live_qty or qty, client_tag
+                )
+                return (not err), sl_id, placed_px, err
+            except Exception as exc:
+                return False, "", 0.0, self._safe_err(exc)
+
+    async def fetch_symbol_realized_pnl(self, symbol: str, since_ms: int) -> tuple[float | None, float | None]:
+        """Returns (net_realized_usdt, last_fill_price) for symbol since since_ms via Demo income/trades."""
+        self._assert_demo_only()
+        async with self._lock:
+            if not self._markets_loaded:
+                await self.exchange.load_markets()
+                self._markets_loaded = True
+            mkt = (self.exchange.markets or {}).get(symbol)
+            market_id = str(mkt.get("id") or "") if isinstance(mkt, dict) else symbol.split(":")[0].replace("/", "")
+            net_pnl: float | None = None
+            has_realized = False
+            try:
+                rows = await self.exchange.fapiPrivateGetIncome(
+                    {"symbol": market_id, "startTime": max(0, int(since_ms)), "limit": 100}
+                )
+                if isinstance(rows, list):
+                    total = 0.0
+                    for r in rows:
+                        itype = str(r.get("incomeType") or "")
+                        if itype in ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE"):
+                            total += float(r.get("income") or 0.0)
+                            if itype == "REALIZED_PNL":
+                                has_realized = True
+                    if has_realized:
+                        net_pnl = total
+            except Exception:
+                pass
+            last_px: float | None = None
+            try:
+                trades = await self.exchange.fetch_my_trades(symbol, since=max(0, int(since_ms)), limit=20)
+                if isinstance(trades, list) and trades:
+                    px = float(trades[-1].get("price") or 0.0)
+                    if px > 0:
+                        last_px = px
+            except Exception:
+                pass
+            return net_pnl, last_px
 
     async def _place_stop_loss_unlocked(
         self,
@@ -407,10 +515,25 @@ class BinanceDemoExecutor:
                 )
                 entry_id = _extract_order_id(entry_order)
                 filled = float(entry_order.get("filled") or 0.0)
+                avg_px = float(entry_order.get("average") or entry_order.get("price") or 0.0)
+                if filled <= 0 or avg_px <= 0:
+                    live_qty, _, live_entry, _ = await self._get_position_info(plan.symbol)
+                    if filled <= 0 and live_qty > 0:
+                        filled = live_qty
+                    if avg_px <= 0 and live_entry > 0:
+                        avg_px = live_entry
+                if avg_px <= 0 and entry_id:
+                    try:
+                        fetched = await self.exchange.fetch_order(entry_id, plan.symbol)
+                        avg_px = float(fetched.get("average") or fetched.get("price") or 0.0)
+                        if filled <= 0:
+                            filled = float(fetched.get("filled") or 0.0)
+                    except Exception:
+                        pass
                 if filled <= 0:
-                    live_qty, _ = await self._get_position_size(plan.symbol)
-                    filled = live_qty if live_qty > 0 else qty
-                avg_px = float(entry_order.get("average") or entry_order.get("price") or demo_px)
+                    filled = qty
+                if avg_px <= 0:
+                    avg_px = demo_px
                 filled = self._round_qty(plan.symbol, filled) or qty
 
                 # Validate SL side against actual fill/mark before placing; if breached, flatten immediately
@@ -561,11 +684,12 @@ class BinanceDemoExecutor:
                 if not self._markets_loaded:
                     await self.exchange.load_markets()
                     self._markets_loaded = True
-                await self._cancel_symbol_orders_unlocked(symbol)
                 qty, direction = await self._get_position_size(symbol)
                 if qty <= 0:
+                    await self._cancel_symbol_orders_unlocked(symbol)
                     return True, 0.0, ""
                 exit_side = "sell" if direction == "LONG" else "buy"
+                # Close position FIRST while SL remains armed; cancel leftover orders only after flatten succeeds
                 order = await self.exchange.create_order(
                     symbol,
                     "market",
@@ -575,6 +699,14 @@ class BinanceDemoExecutor:
                     {"reduceOnly": True, "clientOrderId": _make_client_id(f"{client_tag}_cls")},
                 )
                 avg_px = float(order.get("average") or order.get("price") or 0.0)
+                oid = _extract_order_id(order)
+                if avg_px <= 0 and oid:
+                    try:
+                        fetched = await self.exchange.fetch_order(oid, symbol)
+                        avg_px = float(fetched.get("average") or fetched.get("price") or 0.0)
+                    except Exception:
+                        pass
+                await self._cancel_symbol_orders_unlocked(symbol)
                 return True, avg_px, ""
             except Exception as exc:
                 return False, 0.0, self._safe_err(exc)
@@ -596,18 +728,20 @@ class BinanceDemoExecutor:
                 contracts = abs(float(p.get("contracts") or 0.0))
                 if contracts <= 0:
                     continue
+                info = p.get("info") if isinstance(p.get("info"), dict) else {}
                 side_raw = str(p.get("side") or "").lower()
                 direction = "LONG" if side_raw == "long" else "SHORT"
+                lev_raw = p.get("leverage") or info.get("leverage") or 1
                 positions.append(
                     DemoPosition(
                         symbol=str(p.get("symbol") or ""),
                         direction=direction,
                         contracts=contracts,
-                        entry_price=float(p.get("entryPrice") or 0.0),
-                        mark_price=float(p.get("markPrice") or 0.0),
-                        unrealized_pnl=float(p.get("unrealizedPnl") or 0.0),
-                        leverage=int(float(p.get("leverage") or 1)),
-                        margin_mode=str(p.get("marginMode") or "isolated"),
+                        entry_price=float(p.get("entryPrice") or info.get("entryPrice") or 0.0),
+                        mark_price=float(p.get("markPrice") or info.get("markPrice") or 0.0),
+                        unrealized_pnl=float(p.get("unrealizedPnl") or info.get("unRealizedProfit") or 0.0),
+                        leverage=max(1, int(float(lev_raw))),
+                        margin_mode=str(p.get("marginMode") or info.get("marginType") or "isolated"),
                     )
                 )
 

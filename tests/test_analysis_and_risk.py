@@ -64,7 +64,11 @@ def test_setup_a_trend_pullback_long_and_risk_plan() -> None:
     settings = Settings(
         min_signal_score=55,
         min_net_rr_tp2=1.25,
+        enable_setup_a_pullback=True,
         enable_setup_c_breakout=True,
+        enable_setup_asia_bo=False,
+        enable_setup_sqz_bo=False,
+        enable_setup_rsi_hook=False,
         enable_session_filter=False,
         block_vwap_reset_hours=False,
     )
@@ -198,7 +202,11 @@ def test_setup_c_momentum_breakout_5m() -> None:
     settings = Settings(
         min_signal_score=55,
         min_net_rr_tp2=1.25,
+        enable_setup_a_pullback=True,
         enable_setup_c_breakout=True,
+        enable_setup_asia_bo=False,
+        enable_setup_sqz_bo=False,
+        enable_setup_rsi_hook=False,
         enable_session_filter=False,
         block_vwap_reset_hours=False,
     )
@@ -333,6 +341,10 @@ def test_counter_btc_trend_veto_on_altcoins() -> None:
     settings = Settings(
         min_signal_score=55,
         min_net_rr_tp2=1.25,
+        enable_setup_a_pullback=True,
+        enable_setup_asia_bo=False,
+        enable_setup_sqz_bo=False,
+        enable_setup_rsi_hook=False,
         require_btc_1h_trend=False,
         enable_session_filter=False,
         block_vwap_reset_hours=False,
@@ -381,6 +393,10 @@ def test_counter_btc_trend_veto_on_altcoins() -> None:
     s_macro = Settings(
         min_signal_score=55,
         min_net_rr_tp2=1.25,
+        enable_setup_a_pullback=True,
+        enable_setup_asia_bo=False,
+        enable_setup_sqz_bo=False,
+        enable_setup_rsi_hook=False,
         require_btc_1h_trend=True,
         enable_session_filter=False,
         block_vwap_reset_hours=False,
@@ -424,7 +440,14 @@ def test_session_vwap_reset_and_1h_setup_c_and_setup_b_toggle() -> None:
         live_price=float(df5_vwap["close"].iloc[-2]),
         btc_regime=_neutral_btc(),
         deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
-        settings=Settings(block_vwap_reset_hours=True, enable_session_filter=False),
+        settings=Settings(
+            enable_setup_a_pullback=True,
+            enable_setup_asia_bo=False,
+            enable_setup_sqz_bo=False,
+            enable_setup_rsi_hook=False,
+            block_vwap_reset_hours=True,
+            enable_session_filter=False,
+        ),
         drop_live_bar=True,
     )
     assert res_vwap.signal is None
@@ -442,7 +465,16 @@ def test_session_vwap_reset_and_1h_setup_c_and_setup_b_toggle() -> None:
         live_price=float(df5_late["close"].iloc[-2]),
         btc_regime=_neutral_btc(),
         deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
-        settings=Settings(block_vwap_reset_hours=True, enable_session_filter=True, session_start_utc=7, session_end_utc=16),
+        settings=Settings(
+            enable_setup_a_pullback=True,
+            enable_setup_asia_bo=False,
+            enable_setup_sqz_bo=False,
+            enable_setup_rsi_hook=False,
+            block_vwap_reset_hours=True,
+            enable_session_filter=True,
+            session_start_utc=7,
+            session_end_utc=16,
+        ),
         drop_live_bar=True,
     )
     assert res_late.signal is None

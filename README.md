@@ -52,14 +52,20 @@ CryptoMarketAnalist/
 
 ## Strateji Kurulumları ve Filtreler
 
-### Aktif Kurulumlar
-| Kurulum | TF | Çalışma Penceresi | Özet Kural |
-| :--- | :---: | :---: | :--- |
-| **A** — Güçlü Trend Geri Çekilmesi (`TREND_PULLBACK`) | `5d` | `07–16 UTC` | `1s` + `15d` tam EMA hizası (`ADX >= 22`), `5d` EMA20 dokunuşu + VWAP üstü/altı kapanış, **`1s Lider + 15d Dip` RSI Heatmap** (`1s >= %60` ve `15d <= %55`, SHORT simetrik) + BTC `1s/15d` uyumu. |
-| **D** — Sıkışmış Pozisyon Dönüşü (`CROWDED_SQUEEZE`) | `1s` | `7/24` | `1s RSI <= 34` (LONG) / `>= 66` (SHORT), `3s` coin-OI `>= +%2.5`, dönüş mumu ve `1s` Taker oranı onayı (`> 1.05` / `< 0.95`). |
-| **E** — Long Likidasyon Tepkisi (`LONG_LIQ_FLUSH`) | `1s` | `7/24` | **Yalnızca LONG.** `3s` düşüş `<= -%2.5`, `3s` coin-OI `<= -%2.5` ve hacim `>= 1.4x`. |
+### Aktif Kurulumlar — Alpha Ensemble v2
+| Kurulum | TF | Çalışma Penceresi | Çıkış / Süre | Özet Kural |
+| :--- | :---: | :---: | :---: | :--- |
+| **G** — Asya Aralığı Kırılımı (`ASIA_RANGE_BO`) | `1s` | `07–16 UTC` | `TBE 3.0R` (`+1R → BE`, `48s`) | `00–07 UTC` Asya aralığı (`>=5` bar) hacimli (`>=1.2x`) kırılım + kapalı `4s` EMA20/EMA50 trend uyumu. `350.8` gün `4/2`: `+111.3R`, `PF 1.22` (`48/48` plato pozitif). |
+| **I** — Volatilite Sıkışma Kırılımı (`BB_SQUEEZE_BO`) | `1s` | `7/24` | `TBE 3.0R` (`+1R → BE`, `48s`) | Önceki `100s` BB genişlik yüzdeliği `< %25` + `|BB_z| > 2.0` + hacim `>=1.5x` + kapalı `4s` EMA20/EMA50 uyumu. `350.8` gün `4/2`: `+131.8R`, `PF 1.29` (küme-ayarlı `t=+3.71`). |
+| **H** — 4s Trend İçi RSI Dönüşü (`RSI_HOOK_PULLBACK`) | `1s` | `7/24` | `TBE 3.0R` (`+1R → BE`, `48s`) | Hem parite hem BTC kapalı `4s` EMA20/EMA50 uyumu + `RSI14` `40` üstüne yeşil / `60` altına kırmızı dönüş. `350.8` gün `4/2`: `+72.7R`, `PF 1.23` (`ASIA` korelasyonu `0.10`). |
+| **E** — Long Likidasyon Tepkisi (`LONG_LIQ_FLUSH`) | `1s` | `7/24` | Sabit `2.0R` (`36s`) | **Yalnızca LONG.** `3s` düşüş `<= -%2.5`, `3s` coin-OI `<= -%2.5` ve hacim `>= 1.4x`. *(Not: Binance OI limiti nedeniyle yalnızca `20.6` gün test edildi; `5m` replay `+17.2R`, `PF 3.15`.)* |
+| **D** — Sıkışmış Pozisyon Dönüşü (`CROWDED_SQUEEZE`) | `1s` | `7/24` | `TBE 3.0R` (`+1R → BE`, `36s`) | `1s RSI <= 34` / `>= 66`, `3s` coin-OI `>= +%2.5`, dönüş mumu ve `1s` Taker onayı (`>1.05` / `<0.95`). *(Not: `20.6` gün OI verisi; `5m` replay `+5.8R`, `PF 1.50`.)* |
+
+- **Birleşik `G+I+H` Çekirdek (`350.8` gün, `2026-01..2026-12`, Taker `%0.13` RT + gerçek `8s` fonlama, `4` açık / yön maks `2`, Demo `50/60` parite):** `N=1,351 (3.9/gün)`, `PF 1.28`, `+165.3R`, `DD 20.3R`, `Sharpe 3.48`, `Q1/Q2/Q3/Q4 = +43/+50/+32/+41`, `11/12` ay pozitif, `36/36` çıkış platosu ve `50/50` Monte Carlo rastgele sıralama pozitif.
+- **Demo Takipçi İzolasyonu:** Demo (`demo=True`) pozisyonlar asla mainnet OHLCV ile kapatılmaz veya SL/TP emirleri silinmez. Yalnızca `demo-fapi.binance.com` gerçek kontrat ve `income` kayıtları üzerinden izlenir; `only_if_flat=True` koruması, eksik sunucu SL oto-yenileme ve kapalı `1s` barda `+1R → BE` taşıma aktiftir.
 
 ### Varsayılan Kapalı Kurulumlar (`.env` ile açılabilir)
+- **A** — `TREND_PULLBACK` (`5d`, `ENABLE_SETUP_A_PULLBACK=false`): Dar stop nedeniyle Taker sürtünmesine duyarlı; yerini aynı pencerede daha yüksek verimli `G:Asya` aldı.
 - **B** — `EXTREME_REVERSAL` (`15d`, `ENABLE_SETUP_B_REVERSAL=false`): `21–30` günlük testte negatif.
 - **C** — `MOMENTUM_BREAKOUT` (`5d`, `ENABLE_SETUP_C_BREAKOUT=false`): `20.1` günlük Taker testinde her iki yarıda negatif (`-1.98R`, `PF 0.84`).
 - **F** — `OI_EXPANSION_BREAKOUT` (`1s`, `ENABLE_SETUP_F_OI_BREAKOUT=false`): Tam `5m` bar-bar tekrar + canlı kapanış OI testinde `N=73`, `-1.04R` (`PF 0.97`, `DD %10.8`).

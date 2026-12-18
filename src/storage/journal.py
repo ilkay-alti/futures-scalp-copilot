@@ -120,6 +120,9 @@ class SignalJournal:
             "sl_after_tp1": plan.sl_after_tp1,
             "signal_tf": plan.signal_tf,
             "tp_weights": list(plan.tp_weights),
+            "exit_mode": plan.exit_mode,
+            "be_trigger_price": plan.be_trigger_price,
+            "expiry_hours": plan.expiry_hours,
         }
         with self._connect() as conn:
             cur = conn.execute(
@@ -206,6 +209,8 @@ class SignalJournal:
         default_trail = (entry - 0.35 * sl_dist) if direction == "LONG" else (entry + 0.35 * sl_dist)
         sl_after_tp1 = float(meta.get("sl_after_tp1", default_trail))
         be_sl = entry * (1.0 + cost_pct) if direction == "LONG" else entry * (1.0 - cost_pct)
+        exit_mode = str(meta.get("exit_mode", "PARTIAL"))
+        be_trigger = float(meta.get("be_trigger_price", 0.0))
 
         closed_bars = bars_df.iloc[:-1] if len(bars_df) > 1 else bars_df
         if not closed_bars.empty and isinstance(closed_bars.index, pd.DatetimeIndex):
@@ -217,15 +222,20 @@ class SignalJournal:
         sim_r = 0.0
         active_sl = orig_sl
         sim_closed = False
+        be_moved = False
 
-        for _, bar in relevant.iterrows():
+        for ts_idx, bar in relevant.iterrows():
             high = float(bar["high"])
             low = float(bar["low"])
+            close_px = float(bar["close"])
             sl_hit = (low <= active_sl) if direction == "LONG" else (high >= active_sl)
             if sl_hit:
                 if sim_status == "OPEN":
                     sim_status = "SL"
                     sim_r = -1.0
+                elif sim_status == "BE_TRAIL":
+                    sim_status = "BE"
+                    sim_r = 0.0
                 elif sim_status == "TP1_TRAIL":
                     denom = sl_pct + cost_pct
                     trail_move = (sl_after_tp1 - entry) / entry if direction == "LONG" else (entry - sl_after_tp1) / entry
@@ -240,7 +250,27 @@ class SignalJournal:
             tp2_hit = (high >= tp2) if direction == "LONG" else (low <= tp2)
             tp3_hit = (high >= tp3) if direction == "LONG" else (low <= tp3)
 
+            if exit_mode in ("TBE", "FIXED"):
+                if tp1_hit:
+                    sim_status = "TP1"
+                    sim_r = round(rr1, 4)
+                    sim_closed = True
+                    break
+                if exit_mode == "TBE" and not be_moved and be_trigger > 0:
+                    reached = (high >= be_trigger) if direction == "LONG" else (low <= be_trigger)
+                    safe_close = (close_px > be_sl) if direction == "LONG" else (close_px < be_sl)
+                    if reached and safe_close:
+                        be_moved = True
+                        active_sl = be_sl
+                        sim_status = "BE_TRAIL"
+                continue
+
             if sim_status == "OPEN" and w1 > 0 and tp1_hit:
+                if w2 <= 0 and w3 <= 0:
+                    sim_status = "TP1"
+                    sim_r = round(w1 * rr1, 4)
+                    sim_closed = True
+                    break
                 sim_status = "TP1_TRAIL"
                 sim_r = round(w1 * rr1, 4)
                 active_sl = sl_after_tp1
@@ -263,7 +293,7 @@ class SignalJournal:
                 move_pct = (last_close - entry) / entry if direction == "LONG" else (entry - last_close) / entry
                 denom = sl_pct + cost_pct
                 leg_r = (move_pct - cost_pct) / denom if denom > 0 else 0.0
-                if sim_status == "OPEN":
+                if sim_status in ("OPEN", "BE_TRAIL"):
                     rem_w = 1.0
                     sim_status = "EXPIRED"
                 elif sim_status == "TP1_TRAIL":
@@ -354,16 +384,79 @@ class SignalJournal:
             "closed": True,
         }
 
+    def close_signal_exact(
+        self,
+        signal_id: int,
+        status: str,
+        realized_usdt: float,
+        close_price: float | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Closes an open approved signal using exact exchange-reported realized USDT."""
+        row = self.get_signal_by_id(signal_id)
+        if not row or row.get("decision") != "APPROVED" or row["closed_at"] is not None:
+            return None
+        now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        risk_u = max(1e-9, float(row.get("risk_usdt") or 1.0))
+        realized_r = round(float(realized_usdt) / risk_u, 4)
+        realized_u_round = round(float(realized_usdt), 4)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE signals SET status = ?, realized_r = ?, realized_usdt = ?, closed_at = ? WHERE id = ?",
+                (status, realized_r, realized_u_round, now.isoformat(), signal_id),
+            )
+        if close_price is not None and close_price > 0:
+            self.update_signal_meta(signal_id, {"demo_close_price": float(close_price)})
+        return {
+            "id": signal_id,
+            "symbol": row["symbol"],
+            "direction": row["direction"],
+            "old_status": row["status"],
+            "new_status": status,
+            "close_price": close_price,
+            "realized_r": realized_r,
+            "realized_usdt": round(realized_u_round, 2),
+            "closed": True,
+        }
+
+    def mark_signal_status(
+        self,
+        signal_id: int,
+        status: str,
+        realized_r: float | None = None,
+    ) -> bool:
+        """Updates an open signal's intermediate status (e.g. BE_TRAIL, TP1_TRAIL) without closing it."""
+        row = self.get_signal_by_id(signal_id)
+        if not row or row["closed_at"] is not None:
+            return False
+        new_r = float(row["realized_r"]) if realized_r is None else round(float(realized_r), 4)
+        new_u = round(new_r * float(row["risk_usdt"]), 2)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE signals SET status = ?, realized_r = ?, realized_usdt = ? WHERE id = ?",
+                (status, new_r, new_u, signal_id),
+            )
+        return True
+
     async def evaluate_open_signals(
         self,
         client: Any,
         expiry_hours: int = 12,
-        expiry_hours_1h: int = 24,
+        expiry_hours_1h: int = 36,
+        include_demo: bool = False,
     ) -> list[dict[str, Any]]:
+        """Replays open paper signals against mainnet 5m bars. Skips demo-backed rows by default."""
         open_rows = self.get_open_signals()
         if not open_rows:
             return []
-        oi_1h_setups = {"CROWDED_SQUEEZE", "LONG_LIQ_FLUSH", "OI_EXPANSION_BREAKOUT"}
+        setups_1h = {
+            "CROWDED_SQUEEZE",
+            "LONG_LIQ_FLUSH",
+            "OI_EXPANSION_BREAKOUT",
+            "ASIA_RANGE_BO",
+            "BB_SQUEEZE_BO",
+            "RSI_HOOK_PULLBACK",
+        }
         row_expiries: list[tuple[dict[str, Any], int]] = []
         max_exp = max(1, expiry_hours)
         for row in open_rows:
@@ -371,16 +464,20 @@ class SignalJournal:
                 meta = json.loads(row.get("meta_json") or "{}")
             except Exception:
                 meta = {}
-            tf = str(meta.get("signal_tf") or ("1h" if row.get("setup_type") in oi_1h_setups else "5m"))
-            exp = expiry_hours_1h if tf == "1h" else expiry_hours
+            if meta.get("demo") and not include_demo:
+                continue
+            tf = str(meta.get("signal_tf") or ("1h" if row.get("setup_type") in setups_1h else "5m"))
+            default_exp = expiry_hours_1h if tf == "1h" else expiry_hours
+            exp = int(meta.get("expiry_hours") or default_exp)
             row_expiries.append((row, exp))
             if exp > max_exp:
                 max_exp = exp
+        if not row_expiries:
+            return []
 
-        # Fetch enough 5m bars to replay from OPEN across the full expiry window (+2h buffer)
         bar_limit = min(1000, max(200, int(max_exp * 12) + 24))
         events: list[dict[str, Any]] = []
-        symbols = {r["symbol"] for r in open_rows}
+        symbols = {r["symbol"] for r, _ in row_expiries}
         bars_by_sym: dict[str, pd.DataFrame] = {}
         for sym in symbols:
             try:

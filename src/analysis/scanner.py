@@ -21,6 +21,7 @@ from src.analysis.scorer import (
     SetupSignal,
     evaluate_btc_regime,
     evaluate_symbol_setup,
+    has_1h_alpha_candidate,
     has_1h_oi_candidate,
 )
 from src.config import Settings
@@ -216,7 +217,7 @@ async def build_market_heatmap(
                 return
             df15, df1h = await asyncio.gather(
                 client.fetch_ohlcv_df(pair.symbol, "15m", limit=250),
-                client.fetch_ohlcv_df(pair.symbol, "1h", limit=250),
+                client.fetch_ohlcv_df(pair.symbol, "1h", limit=320),
             )
             if len(df15) >= 30 and len(df1h) >= 30:
                 e15_map[pair.symbol] = enrich_indicators(df15, drop_live_bar=True)
@@ -238,18 +239,21 @@ async def scan_universe(
     settings: Settings,
     progress_cb: ProgressCallback | None = None,
     liq_tracker: LiveLiquidationTracker | None = None,
+    allowed_symbols: set[str] | None = None,
 ) -> UniverseScanOutput:
     """Fast 3-stage scanner: Stage 1 bulk -> Stage 2a 1h/15m RSI heatmap -> Stage 2b selective 5m -> Stage 3 OI/liq."""
     universe = await client.fetch_universe_snapshot(
         top_n=settings.top_n_pairs,
         min_quote_volume_usdt=settings.min_quote_volume_usdt,
     )
+    if allowed_symbols:
+        universe = [p for p in universe if p.symbol in allowed_symbols or p.symbol == "BTC/USDT:USDT"]
     total = len(universe)
 
     btc_5m, btc_15m, btc_1h = await asyncio.gather(
         client.fetch_ohlcv_df("BTC/USDT:USDT", "5m", limit=250),
         client.fetch_ohlcv_df("BTC/USDT:USDT", "15m", limit=250),
-        client.fetch_ohlcv_df("BTC/USDT:USDT", "1h", limit=250),
+        client.fetch_ohlcv_df("BTC/USDT:USDT", "1h", limit=320),
     )
     ebtc5 = enrich_indicators(btc_5m, drop_live_bar=True)
     ebtc15 = enrich_indicators(btc_15m, drop_live_bar=True)
@@ -275,7 +279,7 @@ async def scan_universe(
                 return
             df15, df1h = await asyncio.gather(
                 client.fetch_ohlcv_df(pair.symbol, "15m", limit=250),
-                client.fetch_ohlcv_df(pair.symbol, "1h", limit=250),
+                client.fetch_ohlcv_df(pair.symbol, "1h", limit=320),
             )
             if len(df15) >= 30 and len(df1h) >= 30:
                 e15 = enrich_indicators(df15, drop_live_bar=True)
@@ -307,34 +311,52 @@ async def scan_universe(
     # (priority_key, pair, e5, e15, e1h)
     ShortlistItem = tuple[tuple[int, int, float], PairSnapshot, pd.DataFrame, pd.DataFrame, pd.DataFrame]
 
+    any_5m_enabled = (
+        settings.enable_setup_a_pullback
+        or settings.enable_setup_b_reversal
+        or settings.enable_setup_c_breakout
+    )
+
     async def _eval_2b(sym: str) -> ShortlistItem | None:
+        if allowed_symbols and sym not in allowed_symbols:
+            return None
         pair = pair_by_sym.get(sym)
         if pair is None or pair.spread_pct > settings.max_spread_pct:
             return None
         e1h = e1h_map[sym]
         e15 = e15_map[sym]
-        if len(e1h) < 210 or len(e15) < 210:
+        if len(e1h) < 210:
             return None
         hm_entry = heatmap.get(sym)
-        needs_ac = (not session_blocked) and _needs_5m_ac(pair, e1h, e15, btc_regime, hm_entry, settings)
+        needs_ac = (
+            any_5m_enabled
+            and len(e15) >= 210
+            and (not session_blocked)
+            and _needs_5m_ac(pair, e1h, e15, btc_regime, hm_entry, settings)
+        )
+        alpha_dirs: list[Direction] = has_1h_alpha_candidate(e1h, btc_regime, settings)
         oi_dirs: list[Direction] = has_1h_oi_candidate(e1h, settings)
-        if not needs_ac and not oi_dirs:
+        if not needs_ac and not alpha_dirs and not oi_dirs:
             return None
 
-        try:
-            if sym == "BTC/USDT:USDT":
-                e5 = ebtc5
-            else:
-                df5 = await client.fetch_ohlcv_df(sym, "5m", limit=250)
-                if len(df5) < 215:
-                    return None
-                e5 = enrich_indicators(df5, drop_live_bar=True)
-        except Exception:
-            return None
+        e5 = pd.DataFrame()
+        if needs_ac:
+            try:
+                if sym == "BTC/USDT:USDT":
+                    e5 = ebtc5
+                else:
+                    df5 = await client.fetch_ohlcv_df(sym, "5m", limit=250)
+                    if len(df5) < 215:
+                        needs_ac = False
+                    else:
+                        e5 = enrich_indicators(df5, drop_live_bar=True)
+            except Exception:
+                needs_ac = False
 
         spread_mag = abs(hm_entry.spread) if hm_entry is not None else 0.0
+        vol_mag = float(e1h["vol_ratio"].iloc[-1]) if pd.notna(e1h["vol_ratio"].iloc[-1]) else 1.0
         ac_score = -1
-        if needs_ac:
+        if needs_ac and not e5.empty:
             base_deriv = DerivativesSnapshot(
                 funding_rate=pair.funding_rate,
                 spread_pct=pair.spread_pct,
@@ -356,15 +378,16 @@ async def scan_universe(
             if res.signal is not None:
                 ac_score = res.signal.score
 
-        if ac_score < 0 and not oi_dirs:
+        if ac_score < 0 and not alpha_dirs and not oi_dirs:
             return None
-        prio = (1 if ac_score >= 0 else 0, max(ac_score, 78 if oi_dirs else 0), spread_mag)
+        base_prio = max(ac_score, 84 if alpha_dirs else 0, 80 if oi_dirs else 0)
+        prio = (1 if (alpha_dirs or ac_score >= 0) else 0, base_prio, vol_mag + spread_mag * 0.05)
         return (prio, pair, e5, e15, e1h)
 
     raw_2b = await asyncio.gather(*(_eval_2b(sym) for sym in e1h_map))
     shortlist = [item for item in raw_2b if item is not None]
     shortlist.sort(key=lambda x: x[0], reverse=True)
-    shortlist = shortlist[:16]
+    shortlist = shortlist[:24]
 
     # Stage 3: Targeted coin-OI + taker + orderbook + local estimated liquidation map
     async def _enrich_stage3(item: ShortlistItem) -> tuple[TradePlan | None, str | None]:
@@ -454,10 +477,10 @@ async def scan_single_symbol(
         client.fetch_pair_snapshot(symbol),
         client.fetch_ohlcv_df("BTC/USDT:USDT", "5m", limit=250),
         client.fetch_ohlcv_df("BTC/USDT:USDT", "15m", limit=250),
-        client.fetch_ohlcv_df("BTC/USDT:USDT", "1h", limit=250),
+        client.fetch_ohlcv_df("BTC/USDT:USDT", "1h", limit=320),
         client.fetch_ohlcv_df(symbol, "5m", limit=250),
         client.fetch_ohlcv_df(symbol, "15m", limit=250),
-        client.fetch_ohlcv_df(symbol, "1h", limit=250),
+        client.fetch_ohlcv_df(symbol, "1h", limit=320),
     )
     btc_regime = evaluate_btc_regime(btc_5m, btc_15m, btc_1h=btc_1h, drop_live_bar=True)
     if pair is None:

@@ -1,0 +1,318 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import numpy as np
+import pandas as pd
+
+from src.analysis.indicators import enrich_indicators, trend_bias_4h_closed
+from src.analysis.scorer import (
+    BtcRegime,
+    DerivativesSnapshot,
+    SetupSignal,
+    evaluate_symbol_setup,
+)
+from src.config import Settings
+from src.exchange.demo_executor import BinanceDemoExecutor, DemoAccountSnapshot, DemoPosition
+from src.risk.planner import build_trade_plan
+from src.storage.journal import SignalJournal
+
+
+def _make_1h_trend(n: int = 320, end_utc: str = "2026-12-10 08:00:00+00:00", slope: float = 0.25, base: float = 100.0) -> pd.DataFrame:
+    idx = pd.date_range(end=end_utc, periods=n, freq="1h", tz="UTC")
+    closes = base + np.arange(n, dtype=float) * slope + np.sin(np.arange(n) * 0.4) * 0.8
+    opens = closes - slope * 0.5
+    highs = np.maximum(opens, closes) + 1.0
+    lows = np.minimum(opens, closes) - 1.0
+    vols = np.full(n, 1000.0)
+    return pd.DataFrame({"open": opens, "high": highs, "low": lows, "close": closes, "volume": vols}, index=idx)
+
+
+def _btc_regime(macro_4h: str = "BULLISH") -> BtcRegime:
+    return BtcRegime(
+        bias="NEUTRAL",
+        shock="NONE",
+        last_close=50000.0,
+        atr_5m=100.0,
+        summary_tr="test",
+        macro_1h_bias=macro_4h,  # type: ignore[arg-type]
+        macro_4h_bias=macro_4h,  # type: ignore[arg-type]
+    )
+
+
+def test_trend_bias_4h_closed_ignores_partial_4h_bar() -> None:
+    # End at 09:00 UTC -> current 08:00-12:00 4h bar is incomplete (only 08:00 & 09:00 = 2 bars)
+    df = _make_1h_trend(n=320, end_utc="2026-12-10 09:00:00+00:00", slope=0.3)
+    assert trend_bias_4h_closed(df) == "BULLISH"
+    # Even a huge crash inside the incomplete 08:00-12:00 4h bucket must NOT flip closed 4h bias
+    df_crash = df.copy()
+    df_crash.iloc[-2:, df_crash.columns.get_loc("close")] = 1.0
+    assert trend_bias_4h_closed(df_crash) == "BULLISH"
+
+
+def test_asia_range_bo_triggers_and_rejects_outside_window() -> None:
+    # Last closed bar is 08:00 UTC (index -1), drop_live_bar=False
+    df = _make_1h_trend(n=320, end_utc="2026-12-10 08:00:00+00:00", slope=0.25)
+    # Flatten 00..06 UTC Asian range to [175, 180] and keep 07:00 inside
+    day = df.index.floor("D") == pd.Timestamp("2026-12-10 00:00:00+00:00")
+    asia_mask = day & (df.index.hour < 7)
+    df.loc[asia_mask, "open"] = 177.0
+    df.loc[asia_mask, "close"] = 178.0
+    df.loc[asia_mask, "high"] = 180.0
+    df.loc[asia_mask, "low"] = 175.0
+    df.iloc[-2, df.columns.get_loc("close")] = 179.0
+    df.iloc[-1, df.columns.get_loc("open")] = 179.2
+    df.iloc[-1, df.columns.get_loc("close")] = 183.0
+    df.iloc[-1, df.columns.get_loc("high")] = 183.5
+    df.iloc[-1, df.columns.get_loc("volume")] = 2000.0
+
+    s = Settings(
+        enable_setup_asia_bo=True,
+        enable_setup_sqz_bo=False,
+        enable_setup_rsi_hook=False,
+        enable_setup_d_crowded_squeeze=False,
+        enable_setup_e_long_liq_flush=False,
+    )
+    res = evaluate_symbol_setup(
+        "SOL/USDT:USDT", pd.DataFrame(), pd.DataFrame(), df, 183.0, _btc_regime("BULLISH"),
+        DerivativesSnapshot(spread_pct=0.0001), s, drop_live_bar=False,
+    )
+    assert res.signal is not None
+    assert res.signal.setup_type == "ASIA_RANGE_BO"
+    assert res.signal.direction == "LONG"
+    assert res.signal.signal_tf == "1h"
+
+    plan, err = build_trade_plan(res.signal, s.model_copy(update={"account_equity_usdt": 100.0, "risk_per_trade_pct": 1.0}))
+    assert err is None and plan is not None
+    assert plan.exit_mode == "TBE"
+    assert plan.tp_weights == (1.0, 0.0, 0.0)
+    assert plan.expiry_hours == 48
+    assert plan.be_trigger_price > plan.entry_price
+
+    # Low volume must reject
+    df_lv = df.copy()
+    df_lv.iloc[-1, df_lv.columns.get_loc("volume")] = 500.0
+    res_lv = evaluate_symbol_setup(
+        "SOL/USDT:USDT", pd.DataFrame(), pd.DataFrame(), df_lv, 183.0, _btc_regime("BULLISH"),
+        DerivativesSnapshot(spread_pct=0.0001), s, drop_live_bar=False,
+    )
+    assert res_lv.signal is None
+
+
+def test_bb_squeeze_bo_and_rsi_hook_and_btc_4h_alignment() -> None:
+    # Build BB squeeze: uptrend for 4h EMA20>EMA50, then tight flat 25h range, then sharp breakout
+    df = _make_1h_trend(n=320, end_utc="2026-12-10 20:00:00+00:00", slope=0.35, base=100.0)
+    flat_px = float(df["close"].iloc[-26])
+    for k in range(-25, -1):
+        df.iloc[k, df.columns.get_loc("open")] = flat_px
+        df.iloc[k, df.columns.get_loc("close")] = flat_px + (0.05 if k % 2 == 0 else -0.05)
+        df.iloc[k, df.columns.get_loc("high")] = flat_px + 0.15
+        df.iloc[k, df.columns.get_loc("low")] = flat_px - 0.15
+    df.iloc[-1, df.columns.get_loc("open")] = flat_px
+    df.iloc[-1, df.columns.get_loc("close")] = flat_px + 3.0
+    df.iloc[-1, df.columns.get_loc("high")] = flat_px + 3.2
+    df.iloc[-1, df.columns.get_loc("volume")] = 3000.0
+
+    s_sqz = Settings(
+        enable_setup_asia_bo=False, enable_setup_sqz_bo=True, enable_setup_rsi_hook=False,
+        enable_setup_d_crowded_squeeze=False, enable_setup_e_long_liq_flush=False,
+    )
+    res_sqz = evaluate_symbol_setup(
+        "AVAX/USDT:USDT", pd.DataFrame(), pd.DataFrame(), df, flat_px + 3.0, _btc_regime("NEUTRAL"),
+        DerivativesSnapshot(spread_pct=0.0001), s_sqz, drop_live_bar=False,
+    )
+    assert res_sqz.signal is not None and res_sqz.signal.setup_type == "BB_SQUEEZE_BO"
+
+    # RSI hook: precomputed e1h with RSI crossing 38 -> 43 green bar inside BULLISH 4h
+    e1h = enrich_indicators(_make_1h_trend(n=320, end_utc="2026-12-10 20:00:00+00:00", slope=0.3), drop_live_bar=False)
+    e1h.iloc[-2, e1h.columns.get_loc("rsi14")] = 37.5
+    e1h.iloc[-1, e1h.columns.get_loc("rsi14")] = 42.5
+    c_last = float(e1h["close"].iloc[-1])
+    e1h.iloc[-1, e1h.columns.get_loc("open")] = c_last - 1.0
+
+    s_hk = Settings(
+        enable_setup_asia_bo=False, enable_setup_sqz_bo=False, enable_setup_rsi_hook=True,
+        enable_setup_d_crowded_squeeze=False, enable_setup_e_long_liq_flush=False,
+    )
+    res_ok = evaluate_symbol_setup(
+        "LINK/USDT:USDT", pd.DataFrame(), pd.DataFrame(), e1h, c_last, _btc_regime("BULLISH"),
+        DerivativesSnapshot(spread_pct=0.0001), s_hk, drop_live_bar=False, precomputed=True,
+    )
+    assert res_ok.signal is not None and res_ok.signal.setup_type == "RSI_HOOK_PULLBACK"
+
+    res_no = evaluate_symbol_setup(
+        "LINK/USDT:USDT", pd.DataFrame(), pd.DataFrame(), e1h, c_last, _btc_regime("BEARISH"),
+        DerivativesSnapshot(spread_pct=0.0001), s_hk, drop_live_bar=False, precomputed=True,
+    )
+    assert res_no.signal is None
+
+
+def test_planner_setup_e_fixed_2r_and_d_tbe_3r() -> None:
+    s = Settings(account_equity_usdt=100.0, risk_per_trade_pct=1.0)
+    for st, exp_mode, exp_tp_m in (("LONG_LIQ_FLUSH", "FIXED", 2.0), ("CROWDED_SQUEEZE", "TBE", 3.0)):
+        sig = SetupSignal(
+            symbol="SOL/USDT:USDT", direction="LONG", setup_type=st, setup_name_tr="t", signal_tf="1h",  # type: ignore[arg-type]
+            score=82, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
+            signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
+            rsi14_5m=35.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
+        )
+        plan, err = build_trade_plan(sig, s)
+        assert err is None and plan is not None
+        assert plan.exit_mode == exp_mode
+        assert plan.tp_weights == (1.0, 0.0, 0.0)
+        assert abs(plan.tp1 - (100.0 + exp_tp_m * 2.0)) < 1e-6
+        assert plan.expiry_hours == 36
+
+
+def test_journal_skips_demo_and_handles_tbe_and_fixed(tmp_path: Path) -> None:
+    j = SignalJournal(db_path=str(tmp_path / "j.db"))
+    s = Settings(account_equity_usdt=100.0, risk_per_trade_pct=1.0)
+    sig = SetupSignal(
+        symbol="ETH/USDT:USDT", direction="LONG", setup_type="ASIA_RANGE_BO", setup_name_tr="t", signal_tf="1h",
+        score=82, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
+        signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
+        rsi14_5m=50.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
+    )
+    plan, _ = build_trade_plan(sig, s)
+    assert plan is not None
+    created = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+
+    # Demo row must be untouched by evaluate_open_signals even when mainnet hits SL
+    demo_id = j.add_signal(plan, created_at=created)
+    j.update_signal_meta(demo_id, {"demo": True})
+
+    # Paper TBE row hits +1R (102.0) and closes above BE, then drops to BE -> closes 0.0R
+    paper_id = j.add_signal(plan, created_at=created)
+    idx = pd.date_range(created, periods=4, freq="5min", tz="UTC")
+    bars_be = pd.DataFrame(
+        {
+            "open": [100.0, 101.5, 100.5, 100.0],
+            "high": [102.5, 101.8, 100.6, 100.0],
+            "low": [99.8, 101.0, 99.5, 99.0],
+            "close": [101.5, 101.2, 99.9, 99.5],
+            "volume": [100.0] * 4,
+        },
+        index=idx,
+    )
+    bars_sl = bars_be.copy()
+    bars_sl["low"] = 90.0
+
+    class _FakeClient:
+        async def fetch_ohlcv_df(self, symbol: str, tf: str, limit: int = 200, use_cache: bool = True) -> pd.DataFrame:
+            return bars_be
+
+    evs = asyncio.run(j.evaluate_open_signals(_FakeClient()))
+    assert len(evs) == 1 and evs[0]["id"] == paper_id and evs[0]["new_status"] == "BE" and evs[0]["realized_r"] == 0.0
+    demo_row = j.get_signal_by_id(demo_id)
+    assert demo_row is not None and demo_row["status"] == "OPEN" and demo_row["closed_at"] is None
+
+
+def test_demo_executor_only_if_flat_and_leverage_parsing() -> None:
+    ex = BinanceDemoExecutor("k", "s", {1})
+    ex._markets_loaded = True
+    ex.exchange.markets = {"ETH/USDT:USDT": {"id": "ETHUSDT", "swap": True, "quote": "USDT", "active": True}}
+    ex.exchange.fetch_positions = AsyncMock(
+        return_value=[
+            {
+                "symbol": "ETH/USDT:USDT",
+                "contracts": 0.023,
+                "side": "short",
+                "entryPrice": 1498.22,
+                "markPrice": 1515.0,
+                "unrealizedPnl": -0.38,
+                "leverage": None,
+                "marginMode": "isolated",
+                "info": {"leverage": "16", "positionAmt": "-0.023"},
+            }
+        ]
+    )
+    ex.exchange.cancel_all_orders = AsyncMock(return_value=[])
+    ex.exchange.fetch_balance = AsyncMock(return_value={"USDT": {"total": 5000.0, "free": 4998.0}})
+    ex.exchange.fetch_open_orders = AsyncMock(return_value=[])
+
+    # Must NOT cancel orders when position is open and only_if_flat=True
+    cancelled = asyncio.run(ex.cancel_symbol_orders("ETH/USDT:USDT", only_if_flat=True))
+    assert cancelled == 0
+    ex.exchange.cancel_all_orders.assert_not_called()
+
+    # Must parse leverage from info.leverage when top-level leverage is None
+    snap = asyncio.run(ex.fetch_account_snapshot())
+    assert len(snap.positions) == 1 and snap.positions[0].leverage == 16
+
+
+def test_reconcile_demo_positions_protects_sl_moves_be_and_settles_exact(tmp_path: Path) -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+
+    s = Settings(
+        db_path=str(tmp_path / "j.db"),
+        telegram_allowed_user_ids="123",
+        binance_demo_api_key="k",
+        binance_demo_api_secret="sec",
+        account_equity_usdt=100.0,
+        risk_per_trade_pct=1.0,
+    )
+    bot = ScalpTelegramBot(s)
+    bot._known_chats = {123}
+    bot.client.format_price = MagicMock(side_effect=lambda sym, px: f"{float(px):.2f}")
+
+    sig = SetupSignal(
+        symbol="ETH/USDT:USDT", direction="LONG", setup_type="ASIA_RANGE_BO", setup_name_tr="t", signal_tf="1h",
+        score=82, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
+        signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
+        rsi14_5m=50.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
+    )
+    plan, _ = build_trade_plan(sig, s)
+    assert plan is not None
+    created = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 10, 9, 5, tzinfo=timezone.utc)
+    sig_id = bot.journal.add_signal(plan, created_at=created)
+    bot.journal.update_signal_meta(
+        sig_id,
+        {"demo": True, "demo_sl_id": "sl_old", "demo_sl_price": 98.0, "demo_avg_price": 100.0, "demo_init_qty": 0.5, "demo_be_moved": False},
+    )
+
+    fake_app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1))))
+
+    # 1. Open on Demo, missing SL trigger -> must re-attach SL, NEVER cancel_symbol_orders
+    bot.demo.fetch_account_snapshot = AsyncMock(
+        return_value=DemoAccountSnapshot(
+            5000.0, 4990.0, [DemoPosition("ETH/USDT:USDT", "LONG", 0.5, 100.0, 100.5, 0.25, 10, "isolated")], 0, 0
+        )
+    )
+    bot.demo.fetch_symbol_open_trigger_orders = AsyncMock(return_value=[])
+    bot.demo.ensure_stop_loss = AsyncMock(return_value=(True, "sl_restored", 98.0, ""))
+    bot.demo.cancel_symbol_orders = AsyncMock(return_value=0)
+    bot.client.fetch_ohlcv_df = AsyncMock(return_value=pd.DataFrame())
+
+    upd1 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now))
+    assert upd1 == 1
+    bot.demo.ensure_stop_loss.assert_awaited_once()
+    bot.demo.cancel_symbol_orders.assert_not_called()
+
+    # 2. Closed 1h bar hit +1R (102.0) and closed above BE -> must move SL to BE_TRAIL
+    bot.demo.fetch_symbol_open_trigger_orders = AsyncMock(return_value=[{"id": "sl_restored", "type": "STOP_MARKET"}])
+    bot.demo.replace_stop_loss = AsyncMock(return_value=(True, "sl_be", ""))
+    idx1h = pd.date_range("2026-12-10 08:00:00+00:00", periods=2, freq="1h", tz="UTC")
+    df1h = pd.DataFrame(
+        {"open": [100.0, 101.2], "high": [102.5, 101.5], "low": [99.8, 101.0], "close": [101.2, 101.3], "volume": [100.0, 10.0]},
+        index=idx1h,
+    )
+    bot.client.fetch_ohlcv_df = AsyncMock(return_value=df1h)
+    upd2 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now))
+    assert upd2 == 1
+    bot.demo.replace_stop_loss.assert_awaited_once()
+    r_mid = bot.journal.get_signal_by_id(sig_id)
+    assert r_mid is not None and r_mid["status"] == "BE_TRAIL"
+
+    # 3. Position gone on Demo -> cancel_symbol_orders(only_if_flat=True) + exact realized PnL (+2.85$)
+    bot.demo.fetch_account_snapshot = AsyncMock(return_value=DemoAccountSnapshot(5002.85, 5002.85, [], 0, 0))
+    bot.demo.fetch_symbol_realized_pnl = AsyncMock(return_value=(2.85, 106.0))
+    upd3 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(hours=1)))
+    assert upd3 == 1
+    bot.demo.cancel_symbol_orders.assert_awaited_once_with("ETH/USDT:USDT", only_if_flat=True)
+    r_end = bot.journal.get_signal_by_id(sig_id)
+    assert r_end is not None and r_end["status"] == "TP" and abs(float(r_end["realized_usdt"]) - 2.85) < 1e-4

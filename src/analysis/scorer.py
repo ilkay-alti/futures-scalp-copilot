@@ -5,7 +5,7 @@ from typing import Literal
 
 import pandas as pd
 
-from src.analysis.indicators import enrich_indicators
+from src.analysis.indicators import enrich_indicators, trend_bias_4h_closed
 from src.config import Settings
 
 Direction = Literal["LONG", "SHORT"]
@@ -16,11 +16,16 @@ SetupType = Literal[
     "CROWDED_SQUEEZE",
     "LONG_LIQ_FLUSH",
     "OI_EXPANSION_BREAKOUT",
+    "ASIA_RANGE_BO",
+    "BB_SQUEEZE_BO",
+    "RSI_HOOK_PULLBACK",
 ]
 SignalTimeframe = Literal["5m", "15m", "1h"]
 
 TREND_SETUPS_5M: frozenset[str] = frozenset({"TREND_PULLBACK", "MOMENTUM_BREAKOUT"})
 OI_SETUPS_1H: frozenset[str] = frozenset({"CROWDED_SQUEEZE", "LONG_LIQ_FLUSH", "OI_EXPANSION_BREAKOUT"})
+ALPHA_SETUPS_1H: frozenset[str] = frozenset({"ASIA_RANGE_BO", "BB_SQUEEZE_BO", "RSI_HOOK_PULLBACK"})
+ALL_SETUPS_1H: frozenset[str] = OI_SETUPS_1H | ALPHA_SETUPS_1H
 
 SETUP_NAMES_TR: dict[SetupType, str] = {
     "TREND_PULLBACK": "Güçlü Trend Geri Çekilmesi (5d)",
@@ -29,6 +34,9 @@ SETUP_NAMES_TR: dict[SetupType, str] = {
     "CROWDED_SQUEEZE": "Sıkışmış Pozisyon Dönüşü (1s)",
     "LONG_LIQ_FLUSH": "Long Likidasyon Tepkisi (1s)",
     "OI_EXPANSION_BREAKOUT": "OI Destekli Kırılım (1s)",
+    "ASIA_RANGE_BO": "Asya Aralığı Kırılımı (1s)",
+    "BB_SQUEEZE_BO": "Volatilite Sıkışma Kırılımı (1s)",
+    "RSI_HOOK_PULLBACK": "4s Trend İçi RSI Dönüşü (1s)",
 }
 
 
@@ -40,6 +48,7 @@ class BtcRegime:
     atr_5m: float
     summary_tr: str
     macro_1h_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"] = "NEUTRAL"
+    macro_4h_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"] = "NEUTRAL"
 
 
 @dataclass
@@ -125,7 +134,9 @@ def evaluate_btc_regime(
         bias_tr = "Yatay"
 
     macro_1h_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"] = "NEUTRAL"
+    macro_4h_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"] = "NEUTRAL"
     macro_tr = "Nötr"
+    macro4_tr = "Nötr"
     if btc_1h is not None and not btc_1h.empty:
         e1h = btc_1h if "ema200" in btc_1h.columns else enrich_indicators(btc_1h, drop_live_bar=drop_live_bar)
         if len(e1h) >= 200:
@@ -136,6 +147,13 @@ def evaluate_btc_regime(
             elif float(r1h["close"]) < float(r1h["ema50"]) < float(r1h["ema200"]):
                 macro_1h_bias = "BEARISH"
                 macro_tr = "Düşüş"
+        b4 = trend_bias_4h_closed(e1h)
+        if b4 == "BULLISH":
+            macro_4h_bias = "BULLISH"
+            macro4_tr = "Yükseliş"
+        elif b4 == "BEARISH":
+            macro_4h_bias = "BEARISH"
+            macro4_tr = "Düşüş"
 
     move_1 = c5 - prev1
     move_2 = c5 - prev2
@@ -154,8 +172,9 @@ def evaluate_btc_regime(
         shock=shock,
         last_close=c5,
         atr_5m=atr5,
-        summary_tr=f"15d: {bias_tr} | 1s Makro: {macro_tr} | {shock_tr} (BTC: {c5:,.1f})",
+        summary_tr=f"4s: {macro4_tr} | 1s: {macro_tr} | 15d: {bias_tr} | {shock_tr} (BTC: {c5:,.1f})",
         macro_1h_bias=macro_1h_bias,
+        macro_4h_bias=macro_4h_bias,
     )
 
 
@@ -416,6 +435,139 @@ def _check_oi_expansion_breakout(
     return True, base_score, reasons
 
 
+def _check_asia_range_bo(
+    direction: Direction,
+    e1h: pd.DataFrame,
+    bias_4h: str,
+) -> tuple[bool, int, list[str]]:
+    """Alpha Setup G (1h): 00-07 UTC Asian range breakout (07-16 UTC) aligned with closed 4h EMA20/50."""
+    if not isinstance(e1h.index, pd.DatetimeIndex) or len(e1h) < 12:
+        return False, 0, []
+    if (direction == "LONG" and bias_4h != "BULLISH") or (direction == "SHORT" and bias_4h != "BEARISH"):
+        return False, 0, []
+    row = e1h.iloc[-1]
+    prev = e1h.iloc[-2]
+    cl = float(row["close"])
+    pcl = float(prev["close"])
+    vr = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 0.0
+    if cl <= 0 or pcl <= 0 or vr < 1.2:
+        return False, 0, []
+
+    idx = e1h.index.tz_convert("UTC") if e1h.index.tz is not None else e1h.index.tz_localize("UTC")
+    last_ts = idx[-1]
+    if not (7 <= last_ts.hour <= 16):
+        return False, 0, []
+    day_mask = (idx.floor("D") == last_ts.floor("D")) & (idx.hour < 7)
+    asia = e1h.loc[day_mask]
+    if len(asia) < 5:
+        return False, 0, []
+    asia_h = float(asia["high"].max())
+    asia_l = float(asia["low"].min())
+    if asia_h <= 0 or asia_l <= 0:
+        return False, 0, []
+
+    if direction == "LONG":
+        if not (cl > asia_h and pcl <= asia_h):
+            return False, 0, []
+        txt = f"00–07 UTC Asya zirvesi ({asia_h:.6g}) hacimle ({vr:.2f}x) yukarı kırıldı"
+    else:
+        if not (cl < asia_l and pcl >= asia_l):
+            return False, 0, []
+        txt = f"00–07 UTC Asya dibi ({asia_l:.6g}) hacimle ({vr:.2f}x) aşağı kırıldı"
+
+    score = min(90, 78 + int(min(10.0, vr)))
+    return True, score, [
+        txt,
+        f"Kapalı 4s EMA20/EMA50 trendi yönü destekliyor ({bias_4h}) | +1R sonrası SL başabaş",
+    ]
+
+
+def _check_bb_squeeze_bo(
+    direction: Direction,
+    e1h: pd.DataFrame,
+    bias_4h: str,
+) -> tuple[bool, int, list[str]]:
+    """Alpha Setup I (1h): Prior BB width percentile < 25% + |BB_z| > 2.0 + vol >= 1.5x + closed 4h trend."""
+    if len(e1h) < 105 or "bb_width_pct" not in e1h.columns:
+        return False, 0, []
+    if (direction == "LONG" and bias_4h != "BULLISH") or (direction == "SHORT" and bias_4h != "BEARISH"):
+        return False, 0, []
+    row = e1h.iloc[-1]
+    prev_wp = e1h["bb_width_pct"].iloc[-2]
+    bb_z = row["bb_z"]
+    vr = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 0.0
+    if pd.isna(prev_wp) or pd.isna(bb_z) or float(prev_wp) >= 0.25 or vr < 1.5:
+        return False, 0, []
+    bb_zf = float(bb_z)
+    if direction == "LONG" and bb_zf <= 2.0:
+        return False, 0, []
+    if direction == "SHORT" and bb_zf >= -2.0:
+        return False, 0, []
+
+    score = min(89, 77 + int(min(10.0, vr)))
+    side_tr = "yukarı" if direction == "LONG" else "aşağı"
+    return True, score, [
+        f"100s BB sıkışması (%{float(prev_wp) * 100:.0f} dilim) sonrası {side_tr} genişleme (Z={bb_zf:+.2f}, hacim {vr:.2f}x)",
+        f"Kapalı 4s EMA20/EMA50 trendi uyumlu ({bias_4h}) | +1R sonrası SL başabaş",
+    ]
+
+
+def _check_rsi_hook_pullback(
+    direction: Direction,
+    e1h: pd.DataFrame,
+    bias_4h: str,
+    btc_4h_bias: str,
+) -> tuple[bool, int, list[str]]:
+    """Alpha Setup H (1h): RSI14 crosses back above 40 / below 60 inside aligned coin+BTC closed 4h trend."""
+    if len(e1h) < 30:
+        return False, 0, []
+    if direction == "LONG" and not (bias_4h == "BULLISH" and btc_4h_bias == "BULLISH"):
+        return False, 0, []
+    if direction == "SHORT" and not (bias_4h == "BEARISH" and btc_4h_bias == "BEARISH"):
+        return False, 0, []
+    row = e1h.iloc[-1]
+    prev = e1h.iloc[-2]
+    r_cur, r_prev = row["rsi14"], prev["rsi14"]
+    if pd.isna(r_cur) or pd.isna(r_prev):
+        return False, 0, []
+    rc, rp = float(r_cur), float(r_prev)
+    cl, op = float(row["close"]), float(row["open"])
+    if direction == "LONG":
+        if not (rp < 40.0 and rc >= 40.0 and cl > op):
+            return False, 0, []
+        txt = f"1s RSI14 ({rp:.1f} → {rc:.1f}) 40 üstüne yeşil mumla döndü"
+    else:
+        if not (rp > 60.0 and rc <= 60.0 and cl < op):
+            return False, 0, []
+        txt = f"1s RSI14 ({rp:.1f} → {rc:.1f}) 60 altına kırmızı mumla döndü"
+
+    depth = min(10.0, abs(50.0 - rp) / 5.0)
+    score = min(88, 76 + int(depth))
+    return True, score, [
+        txt,
+        f"Hem parite hem BTC kapalı 4s EMA20/EMA50 trendi uyumlu ({bias_4h}) | +1R sonrası SL başabaş",
+    ]
+
+
+def has_1h_alpha_candidate(e1h: pd.DataFrame, btc_regime: BtcRegime, settings: Settings) -> list[Direction]:
+    """Fast OHLCV-only 1h filter for validated Alpha Ensemble setups (ASIA_BO, SQZ_BO, RSI_HOOK)."""
+    if not (settings.enable_setup_asia_bo or settings.enable_setup_sqz_bo or settings.enable_setup_rsi_hook):
+        return []
+    if len(e1h) < 105:
+        return []
+    bias_4h = trend_bias_4h_closed(e1h)
+    if bias_4h == "NEUTRAL":
+        return []
+    d: Direction = "LONG" if bias_4h == "BULLISH" else "SHORT"
+    if settings.enable_setup_asia_bo and _check_asia_range_bo(d, e1h, bias_4h)[0]:
+        return [d]
+    if settings.enable_setup_sqz_bo and _check_bb_squeeze_bo(d, e1h, bias_4h)[0]:
+        return [d]
+    if settings.enable_setup_rsi_hook and _check_rsi_hook_pullback(d, e1h, bias_4h, btc_regime.macro_4h_bias)[0]:
+        return [d]
+    return []
+
+
 def _score_confluence(
     direction: Direction,
     setup_type: SetupType,
@@ -550,11 +702,27 @@ def evaluate_symbol_setup(
     if precomputed:
         e5, e15, e1h = df_5m, df_15m, df_1h
     else:
-        e5 = enrich_indicators(df_5m, drop_live_bar=drop_live_bar)
-        e15 = enrich_indicators(df_15m, drop_live_bar=drop_live_bar)
+        e5 = enrich_indicators(df_5m, drop_live_bar=drop_live_bar) if not df_5m.empty else df_5m
+        e15 = enrich_indicators(df_15m, drop_live_bar=drop_live_bar) if not df_15m.empty else df_15m
         e1h = enrich_indicators(df_1h, drop_live_bar=drop_live_bar)
 
-    if len(e5) < 210 or len(e15) < 210 or len(e1h) < 210:
+    any_5m_enabled = (
+        settings.enable_setup_a_pullback
+        or settings.enable_setup_b_reversal
+        or settings.enable_setup_c_breakout
+    )
+    any_1h_oi_enabled = (
+        settings.enable_setup_d_crowded_squeeze
+        or settings.enable_setup_e_long_liq_flush
+        or settings.enable_setup_f_oi_breakout
+    )
+    any_1h_alpha_enabled = (
+        settings.enable_setup_asia_bo
+        or settings.enable_setup_sqz_bo
+        or settings.enable_setup_rsi_hook
+    )
+    has_5m_15m = len(e5) >= 210 and len(e15) >= 210
+    if len(e1h) < 210 or (not has_5m_15m and not (any_1h_oi_enabled or any_1h_alpha_enabled)):
         return ScanResult(symbol=symbol, signal=None, rejection_reasons_tr=["Yetersiz geçmiş mum verisi (<210 kapalı bar)"])
 
     if deriv.spread_pct > settings.max_spread_pct:
@@ -565,7 +733,7 @@ def evaluate_symbol_setup(
         )
 
     session_block_reason: str | None = None
-    if isinstance(e5.index, pd.DatetimeIndex):
+    if any_5m_enabled and has_5m_15m and isinstance(e5.index, pd.DatetimeIndex):
         last_ts = e5.index[-1]
         utc_ts = last_ts.tz_convert("UTC") if last_ts.tz is not None else last_ts.tz_localize("UTC")
         close_hour = (utc_ts + pd.Timedelta(minutes=5)).hour
@@ -576,27 +744,24 @@ def evaluate_symbol_setup(
                 f"Aktif yüksek likidite seansı dışı ({settings.session_start_utc:02d}:00–{settings.session_end_utc:02d}:59 UTC)"
             )
 
-    any_1h_oi_enabled = (
-        settings.enable_setup_d_crowded_squeeze
-        or settings.enable_setup_e_long_liq_flush
-        or settings.enable_setup_f_oi_breakout
-    )
-    if session_block_reason and not (any_1h_oi_enabled and (deriv.oi_delta_3h_pct is not None or deriv.oi_delta_1h_pct is not None)):
+    has_oi_data = deriv.oi_delta_3h_pct is not None or deriv.oi_delta_1h_pct is not None
+    if session_block_reason and not ((any_1h_oi_enabled and has_oi_data) or any_1h_alpha_enabled):
         return ScanResult(symbol=symbol, signal=None, rejection_reasons_tr=[session_block_reason])
 
-    row5 = e5.iloc[-1]
-    row15 = e15.iloc[-1]
     row1h = e1h.iloc[-1]
-    atr5 = float(row5["atr14"])
-    atr15 = float(row15["atr14"])
     atr1h = float(row1h["atr14"]) if pd.notna(row1h["atr14"]) else 0.0
+    row5 = e5.iloc[-1] if has_5m_15m else row1h
+    row15 = e15.iloc[-1] if has_5m_15m else row1h
+    atr5 = float(row5["atr14"]) if (has_5m_15m and pd.notna(row5["atr14"])) else 0.0
+    atr15 = float(row15["atr14"]) if (has_5m_15m and pd.notna(row15["atr14"])) else 0.0
 
-    if atr5 <= 0 or atr15 <= 0 or float(row5["close"]) <= 0 or float(row15["close"]) <= 0:
+    if float(row1h["close"]) <= 0 or (atr1h <= 0 and (atr5 <= 0 or atr15 <= 0)):
         return ScanResult(symbol=symbol, signal=None, rejection_reasons_tr=["Geçersiz ATR veya fiyat verisi"])
 
     if session_block_reason:
         rejections.append(session_block_reason)
 
+    bias_4h = trend_bias_4h_closed(e1h) if any_1h_alpha_enabled else "NEUTRAL"
     is_btc = symbol == "BTC/USDT:USDT"
     best_signal: SetupSignal | None = None
 
@@ -620,10 +785,11 @@ def evaluate_symbol_setup(
             continue
 
         matched: list[tuple[SetupType, SignalTimeframe, int, list[str]]] = []
-        if not session_block_reason and not btc_shock_blocks:
-            ok_a, pts_a, reasons_a = _check_trend_pullback(dir_lit, row5, row15, row1h)
-            if ok_a:
-                matched.append(("TREND_PULLBACK", "5m", pts_a, reasons_a))
+        if has_5m_15m and atr5 > 0 and atr15 > 0 and not session_block_reason and not btc_shock_blocks:
+            if settings.enable_setup_a_pullback:
+                ok_a, pts_a, reasons_a = _check_trend_pullback(dir_lit, row5, row15, row1h)
+                if ok_a:
+                    matched.append(("TREND_PULLBACK", "5m", pts_a, reasons_a))
             if settings.enable_setup_b_reversal:
                 ok_b, pts_b, reasons_b = _check_extreme_reversal(dir_lit, e15, row1h)
                 if ok_b:
@@ -634,6 +800,18 @@ def evaluate_symbol_setup(
                     matched.append(("MOMENTUM_BREAKOUT", "5m", pts_c, reasons_c))
 
         if atr1h > 0:
+            if settings.enable_setup_asia_bo:
+                ok_g, pts_g, reasons_g = _check_asia_range_bo(dir_lit, e1h, bias_4h)
+                if ok_g:
+                    matched.append(("ASIA_RANGE_BO", "1h", pts_g, reasons_g))
+            if settings.enable_setup_sqz_bo:
+                ok_i, pts_i, reasons_i = _check_bb_squeeze_bo(dir_lit, e1h, bias_4h)
+                if ok_i:
+                    matched.append(("BB_SQUEEZE_BO", "1h", pts_i, reasons_i))
+            if settings.enable_setup_rsi_hook:
+                ok_h, pts_h, reasons_h = _check_rsi_hook_pullback(dir_lit, e1h, bias_4h, btc_regime.macro_4h_bias)
+                if ok_h:
+                    matched.append(("RSI_HOOK_PULLBACK", "1h", pts_h, reasons_h))
             if settings.enable_setup_d_crowded_squeeze and not btc_shock_blocks:
                 ok_d, pts_d, reasons_d = _check_crowded_squeeze(dir_lit, e1h, deriv)
                 if ok_d:
@@ -720,9 +898,17 @@ def evaluate_symbol_setup(
                     rejections.append(drift_err)
                     continue
 
-            total_score, extra_reasons = _score_confluence(
-                dir_lit, setup_type, base_pts, vol_for_score, deriv, btc_regime, is_btc, settings=settings
-            )
+            if setup_type in ALPHA_SETUPS_1H:
+                total_score = int(base_pts)
+                extra_reasons: list[str] = []
+                if deriv.liq_magnet_price is not None:
+                    extra_reasons.append(f"Yakın tahmini likidasyon mıknatısı: {deriv.liq_magnet_price:.6g}")
+                if deriv.liq_trap_price is not None:
+                    extra_reasons.append(f"Bilgi: SL yakınında likidasyon kümesi ({deriv.liq_trap_price:.6g})")
+            else:
+                total_score, extra_reasons = _score_confluence(
+                    dir_lit, setup_type, base_pts, vol_for_score, deriv, btc_regime, is_btc, settings=settings
+                )
 
             if total_score < settings.min_signal_score:
                 rejections.append(
@@ -730,7 +916,8 @@ def evaluate_symbol_setup(
                 )
                 continue
 
-            recent_5 = e5.iloc[-5:]
+            recent_src = e5 if has_5m_15m else e1h
+            recent_5 = recent_src.iloc[-5:]
             bar_ts_str = str(sig_row.name) if sig_row.name is not None else ""
             candidate = SetupSignal(
                 symbol=symbol,
@@ -748,9 +935,9 @@ def evaluate_symbol_setup(
                 signal_bar_high=float(sig_row["high"]),
                 recent_5_low=float(recent_5["low"].min()),
                 recent_5_high=float(recent_5["high"].max()),
-                rsi14_5m=float(row5["rsi14"]),
-                adx14_15m=float(row15["adx14"]),
-                vol_ratio_5m=float(row5["vol_ratio"]),
+                rsi14_5m=float(row5["rsi14"]) if pd.notna(row5["rsi14"]) else 50.0,
+                adx14_15m=float(row15["adx14"]) if pd.notna(row15["adx14"]) else 0.0,
+                vol_ratio_5m=float(row5["vol_ratio"]) if pd.notna(row5["vol_ratio"]) else 1.0,
                 deriv=deriv,
                 btc_regime=btc_regime,
                 reasons_tr=setup_reasons + extra_reasons,

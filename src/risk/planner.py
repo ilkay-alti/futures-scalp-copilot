@@ -35,6 +35,9 @@ class TradePlan:
     min_notional: float = 5.0
     tp_weights: tuple[float, float, float] = (0.4, 0.4, 0.2)
     tp_split_label_tr: str = "%40 / %40 / %20"
+    exit_mode: str = "PARTIAL"
+    be_trigger_price: float = 0.0
+    expiry_hours: int = 0
     reasons_tr: list[str] = field(default_factory=list)
     btc_summary_tr: str = ""
     funding_rate: float = 0.0
@@ -63,12 +66,29 @@ def build_trade_plan(
     if entry <= 0 or sig_atr <= 0:
         return None, "Geçersiz giriş fiyatı veya ATR"
 
+    round_trip_cost_pct = 2.0 * settings.taker_fee_pct + settings.slippage_pct
+    exit_mode = "PARTIAL"
+    expiry_hours = settings.signal_expiry_hours_1h if signal.signal_tf == "1h" else settings.signal_expiry_hours
     if signal.setup_type == "EXTREME_REVERSAL":
         sl_dist = 1.8 * signal.atr_15m
         tp1_m, tp2_m, tp3_m = 1.0, 1.5, 2.2
-    elif signal.setup_type in ("CROWDED_SQUEEZE", "LONG_LIQ_FLUSH"):
+    elif signal.setup_type in ("ASIA_RANGE_BO", "BB_SQUEEZE_BO", "RSI_HOOK_PULLBACK"):
         sl_dist = 2.0 * signal.atr_1h
-        tp1_m, tp2_m, tp3_m = 1.2, 1.8, 2.6
+        tp_m = max(1.5, float(settings.tbe_tp_r))
+        tp1_m = tp2_m = tp3_m = tp_m
+        exit_mode = "TBE"
+        expiry_hours = settings.signal_expiry_hours_tbe
+    elif signal.setup_type == "CROWDED_SQUEEZE":
+        sl_dist = 2.0 * signal.atr_1h
+        tp_m = max(1.5, float(settings.tbe_tp_r))
+        tp1_m = tp2_m = tp3_m = tp_m
+        exit_mode = "TBE"
+        expiry_hours = settings.signal_expiry_hours_1h
+    elif signal.setup_type == "LONG_LIQ_FLUSH":
+        sl_dist = 2.0 * signal.atr_1h
+        tp1_m = tp2_m = tp3_m = 2.0
+        exit_mode = "FIXED"
+        expiry_hours = settings.signal_expiry_hours_1h
     elif signal.setup_type == "OI_EXPANSION_BREAKOUT":
         sl_dist = 2.0 * signal.atr_1h
         tp1_m, tp2_m, tp3_m = 1.2, 2.0, 3.0
@@ -79,16 +99,19 @@ def build_trade_plan(
     zone_pad = 0.15 * sig_atr
     entry_zone_low = max(1e-9, entry - zone_pad)
     entry_zone_high = entry + zone_pad
+    be_r = max(0.5, float(settings.tbe_be_trigger_r))
 
     if signal.direction == "LONG":
         stop_loss = entry - sl_dist
-        sl_after_tp1 = entry - 0.35 * sl_dist
+        sl_after_tp1 = entry * (1.0 + round_trip_cost_pct) if exit_mode == "TBE" else entry - 0.35 * sl_dist
+        be_trigger_price = (entry + be_r * sl_dist) if exit_mode == "TBE" else 0.0
         tp1 = entry + tp1_m * sl_dist
         tp2 = entry + tp2_m * sl_dist
         tp3 = entry + tp3_m * sl_dist
     else:
         stop_loss = entry + sl_dist
-        sl_after_tp1 = entry + 0.35 * sl_dist
+        sl_after_tp1 = entry * (1.0 - round_trip_cost_pct) if exit_mode == "TBE" else entry + 0.35 * sl_dist
+        be_trigger_price = max(1e-9, entry - be_r * sl_dist) if exit_mode == "TBE" else 0.0
         tp1 = max(1e-9, entry - tp1_m * sl_dist)
         tp2 = max(1e-9, entry - tp2_m * sl_dist)
         tp3 = max(1e-9, entry - tp3_m * sl_dist)
@@ -106,7 +129,6 @@ def build_trade_plan(
             f"Stop mesafesi çok geniş (%{sl_pct * 100:.2f} > %{max_sl * 100:.2f}); limit aşılıyor",
         )
 
-    round_trip_cost_pct = 2.0 * settings.taker_fee_pct + settings.slippage_pct
     if round_trip_cost_pct / sl_pct > settings.max_fee_to_sl_ratio:
         return (
             None,
@@ -147,7 +169,13 @@ def build_trade_plan(
             f"Pozisyon tutarı (${notional_usdt:.1f}) borsa minimum emir sınırının (${min_notional:.1f}) altında",
         )
 
-    if notional_usdt * 0.20 >= min_notional:
+    if exit_mode == "TBE":
+        tp_weights = (1.0, 0.0, 0.0)
+        tp_split_label_tr = f"%100 Tek Hedef ({tp1_m:.1f}R) | +{be_r:.1f}R → Stop Başabaş ({expiry_hours}s)"
+    elif exit_mode == "FIXED":
+        tp_weights = (1.0, 0.0, 0.0)
+        tp_split_label_tr = f"%100 Tek Hedef ({tp1_m:.1f}R) ({expiry_hours}s)"
+    elif notional_usdt * 0.20 >= min_notional:
         tp_weights = (0.4, 0.4, 0.2)
         tp_split_label_tr = "%40 / %40 / %20"
     elif notional_usdt * 0.50 >= min_notional:
@@ -190,6 +218,9 @@ def build_trade_plan(
             min_notional=min_notional,
             tp_weights=tp_weights,
             tp_split_label_tr=tp_split_label_tr,
+            exit_mode=exit_mode,
+            be_trigger_price=be_trigger_price,
+            expiry_hours=expiry_hours,
             reasons_tr=reasons,
             btc_summary_tr=signal.btc_regime.summary_tr,
             funding_rate=signal.deriv.funding_rate,

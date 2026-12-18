@@ -105,10 +105,38 @@ def enrich_indicators(df: pd.DataFrame, drop_live_bar: bool = False) -> pd.DataF
     ma20 = work["close"].rolling(20, min_periods=20).mean()
     sd20 = work["close"].rolling(20, min_periods=20).std()
     work["bb_z"] = (work["close"] - ma20) / sd20.replace(0.0, np.nan)
+    bb_width = (4.0 * sd20) / ma20.replace(0.0, np.nan)
+    work["bb_width_pct"] = bb_width.rolling(100, min_periods=60).rank(pct=True)
     work["don_hi20"] = work["high"].shift(1).rolling(20, min_periods=20).max()
     work["don_lo20"] = work["low"].shift(1).rolling(20, min_periods=20).min()
     work["vwap_dist_atr"] = (work["close"] - work["vwap"]) / work["atr14"].replace(0.0, np.nan)
     return work
+
+
+def trend_bias_4h_closed(df_1h: pd.DataFrame) -> str:
+    """Computes 'BULLISH'|'BEARISH'|'NEUTRAL' EMA20/EMA50 bias on strictly completed 4h bars (zero lookahead)."""
+    if df_1h.empty or not isinstance(df_1h.index, pd.DatetimeIndex) or len(df_1h) < 80:
+        return "NEUTRAL"
+    idx = df_1h.index.tz_convert("UTC") if df_1h.index.tz is not None else df_1h.index.tz_localize("UTC")
+    closes = pd.Series(df_1h["close"].to_numpy(dtype=float), index=idx).dropna()
+    if len(closes) < 80:
+        return "NEUTRAL"
+    res = closes.resample("4h", label="right", closed="left")
+    cnt = res.count()
+    c4 = res.last()[cnt == 4].dropna()
+    last_1h_close = idx[-1] + pd.Timedelta(hours=1)
+    c4 = c4[c4.index <= last_1h_close]
+    if len(c4) < 50:
+        return "NEUTRAL"
+    e20 = float(ema(c4, 20).iloc[-1])
+    e50 = float(ema(c4, 50).iloc[-1])
+    if np.isnan(e20) or np.isnan(e50):
+        return "NEUTRAL"
+    if e20 > e50:
+        return "BULLISH"
+    if e20 < e50:
+        return "BEARISH"
+    return "NEUTRAL"
 
 
 def prior_swing_high_low(df: pd.DataFrame, lookback: int = 20) -> tuple[float, float]:

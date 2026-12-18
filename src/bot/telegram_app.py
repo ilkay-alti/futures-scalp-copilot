@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace as dc_replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import html
 import json
 import math
@@ -56,12 +56,17 @@ BOT_COMMANDS = [
 
 STATUS_LABELS_TR = {
     "OPEN": "AÇIK",
+    "BE_TRAIL": "Başabaş Koruma (Stop → BE)",
     "TP1_TRAIL": "TP1 Alındı (Stop -0.35R)",
     "TP2_BE": "TP2 Alındı (Stop Başabaş)",
+    "TP1": "Hedef (TP)",
+    "TP": "Hedef (TP)",
     "TP3": "TP3 Tamamlandı",
+    "BE": "Başabaş Kapandı (BE)",
     "SL": "Stop Oldu",
     "EXPIRED": "Süre Doldu",
     "MANUAL_CLOSE": "Manuel Kapatıldı",
+    "CLOSED": "Borsada Kapandı",
     "REJECTED": "Reddedildi",
 }
 
@@ -186,18 +191,31 @@ def format_signal_card_tr(
     extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
 
     w1, w2, w3 = plan.tp_weights
-    tp1_line = (
-        f"✅ <b>TP1 (%{int(w1 * 100)} | Stop→{p(plan.sl_after_tp1)}):</b> <code>{p(plan.tp1)}</code> (Net {plan.net_rr_tp1:.2f}R)\n"
-        if w1 > 0
-        else ""
-    )
-    tp2_note = " | Stop→BE" if w3 > 0 else ""
-    tp2_line = f"✅ <b>TP2 (%{int(w2 * 100)}{tp2_note}):</b> <code>{p(plan.tp2)}</code> (Net {plan.net_rr_tp2:.2f}R)\n"
-    tp3_line = (
-        f"✅ <b>TP3 (%{int(w3 * 100)}):</b> <code>{p(plan.tp3)}</code> (Net {plan.net_rr_tp3:.2f}R)\n"
-        if w3 > 0
-        else ""
-    )
+    if plan.exit_mode in ("TBE", "FIXED") and w1 >= 0.99 and w2 <= 0 and w3 <= 0:
+        tp1_line = f"✅ <b>Hedef TP (%100):</b> <code>{p(plan.tp1)}</code> (Net {plan.net_rr_tp1:.2f}R)\n"
+        tp2_line = (
+            f"🛡️ <b>Başabaş Tetik (+1R):</b> <code>{p(plan.be_trigger_price)}</code> → Stop: <code>{p(plan.sl_after_tp1)}</code>\n"
+            if plan.exit_mode == "TBE" and plan.be_trigger_price > 0
+            else ""
+        )
+        tp3_line = ""
+    else:
+        tp1_line = (
+            f"✅ <b>TP1 (%{int(w1 * 100)} | Stop→{p(plan.sl_after_tp1)}):</b> <code>{p(plan.tp1)}</code> (Net {plan.net_rr_tp1:.2f}R)\n"
+            if w1 > 0
+            else ""
+        )
+        tp2_note = " | Stop→BE" if w3 > 0 else ""
+        tp2_line = (
+            f"✅ <b>TP2 (%{int(w2 * 100)}{tp2_note}):</b> <code>{p(plan.tp2)}</code> (Net {plan.net_rr_tp2:.2f}R)\n"
+            if w2 > 0
+            else ""
+        )
+        tp3_line = (
+            f"✅ <b>TP3 (%{int(w3 * 100)}):</b> <code>{p(plan.tp3)}</code> (Net {plan.net_rr_tp3:.2f}R)\n"
+            if w3 > 0
+            else ""
+        )
 
     exec_hint = (
         "Hızlı kırılım/tasfiye kurulumu: Giriş Bölgesinden Limit veya düşük kaymalı Piyasa emri kullanılabilir."
@@ -320,18 +338,26 @@ class ScalpTelegramBot:
             pass
 
     def _active_setups_label(self) -> str:
-        active = ["A"]
+        active: list[str] = []
+        if self.settings.enable_setup_asia_bo:
+            active.append("G:Asya")
+        if self.settings.enable_setup_sqz_bo:
+            active.append("I:Sıkışma")
+        if self.settings.enable_setup_rsi_hook:
+            active.append("H:RSI")
+        if self.settings.enable_setup_d_crowded_squeeze:
+            active.append("D:OI")
+        if self.settings.enable_setup_e_long_liq_flush:
+            active.append("E:Liq")
+        if self.settings.enable_setup_a_pullback:
+            active.append("A:5d")
         if self.settings.enable_setup_b_reversal:
             active.append("B")
         if self.settings.enable_setup_c_breakout:
             active.append("C")
-        if self.settings.enable_setup_d_crowded_squeeze:
-            active.append("D")
-        if self.settings.enable_setup_e_long_liq_flush:
-            active.append("E")
         if self.settings.enable_setup_f_oi_breakout:
             active.append("F")
-        return ", ".join(active)
+        return ", ".join(active) or "Yok"
 
     def _demo_ready(self, require_auto: bool = False) -> bool:
         if not (self.demo.is_configured and self.demo.has_allowed_users):
@@ -373,7 +399,21 @@ class ScalpTelegramBot:
             return None, None, res.error_tr or "Demo emri açılamadı."
 
         rc = res.receipt
-        adj_plan = dc_replace(plan, entry_price=rc.avg_price, stop_loss=rc.sl_price, quantity_coin=rc.filled_qty)
+        sl_dist = abs(rc.avg_price - rc.sl_price) if rc.avg_price > 0 and rc.sl_price > 0 else abs(plan.entry_price - plan.stop_loss)
+        adj_be_trig = plan.be_trigger_price
+        adj_sl_t1 = plan.sl_after_tp1
+        if plan.exit_mode == "TBE" and rc.avg_price > 0:
+            be_r = max(0.5, float(self.settings.tbe_be_trigger_r))
+            adj_be_trig = (rc.avg_price + be_r * sl_dist) if plan.direction == "LONG" else max(1e-9, rc.avg_price - be_r * sl_dist)
+            adj_sl_t1 = rc.avg_price * (1.0 + plan.round_trip_cost_pct) if plan.direction == "LONG" else rc.avg_price * (1.0 - plan.round_trip_cost_pct)
+        adj_plan = dc_replace(
+            plan,
+            entry_price=rc.avg_price,
+            stop_loss=rc.sl_price,
+            sl_after_tp1=adj_sl_t1,
+            be_trigger_price=adj_be_trig,
+            quantity_coin=rc.filled_qty,
+        )
         sig_id = self.journal.add_signal(adj_plan, decision="APPROVED")
         self.journal.update_signal_meta(
             sig_id,
@@ -384,7 +424,9 @@ class ScalpTelegramBot:
                 "demo_sl_price": rc.sl_price,
                 "demo_tp_ids": rc.tp_order_ids,
                 "demo_filled_qty": rc.filled_qty,
+                "demo_init_qty": rc.filled_qty,
                 "demo_avg_price": rc.avg_price,
+                "demo_be_moved": False,
             },
         )
         return sig_id, rc, ""
@@ -711,7 +753,7 @@ class ScalpTelegramBot:
             f"• Çalışma süresi: <b>{up_h}s {up_m}dk</b>\n"
             f"• Evren: <b>İlk {self.settings.top_n_pairs}</b> (min ${self.settings.min_quote_volume_usdt/1e6:.0f}M hacim)\n"
             f"• Aktif kurulumlar: <b>{self._active_setups_label()}</b>\n"
-            f"• 5d Seans (<code>A</code>): <b>{self.settings.session_start_utc:02d}:00–{self.settings.session_end_utc:02d}:59 UTC</b> | 1s OI: <b>7/24</b>\n"
+            f"• 1s Alpha: <b>Asya 07–16 UTC | Sıkışma/RSI/OI 7/24</b> (Cool-down: {self.settings.auto_scan_cooldown_1h_hours}s)\n"
             f"• Kasa / Risk: <b>${self.settings.account_equity_usdt:,.1f}</b> / <b>%{self.settings.risk_per_trade_pct:.2f}</b>\n"
             f"• Açık pozisyon: <b>Demo {demo_cnt}/{self.settings.max_open_positions}</b> | Kağıt {paper_cnt} (yön maks {self.settings.max_same_direction_positions})\n"
             f"• Canlı Liq WS: {ws_tr} | Heatmap önbellek: {hm_tr}\n"
@@ -1059,7 +1101,9 @@ class ScalpTelegramBot:
             except Exception:
                 meta = {}
             active_sl = float(r["sl"])
-            if r["status"] == "TP1_TRAIL" and meta.get("sl_after_tp1") is not None:
+            if r["status"] in ("TP1_TRAIL", "BE_TRAIL") and meta.get("demo_sl_price"):
+                active_sl = float(meta["demo_sl_price"])
+            elif r["status"] in ("TP1_TRAIL", "BE_TRAIL") and meta.get("sl_after_tp1") is not None:
                 active_sl = float(meta["sl_after_tp1"])
             elif r["status"] == "TP2_BE":
                 cost = float(meta.get("round_trip_cost_pct", 0.0013))
@@ -1090,20 +1134,33 @@ class ScalpTelegramBot:
                 return
             close_px = 0.0
             demo_note = ""
-            if self.journal.get_signal_meta(row).get("demo") and self.demo.is_configured:
+            exact_usdt: float | None = None
+            is_demo_row = bool(self.journal.get_signal_meta(row).get("demo") and self.demo.is_configured)
+            if is_demo_row:
                 ok, fill_px, err = await self.demo.close_symbol_position(row["symbol"], client_tag=f"c{sig_id}")
                 if not ok:
                     await self._reply(update.effective_message, f"❌ Demo pozisyon kapatılamadı: <code>{html.escape(err)}</code>", parse_mode=ParseMode.HTML)
                     return
                 close_px = fill_px
                 demo_note = " (Demo)"
+                try:
+                    created_ms = int(datetime.fromisoformat(row["created_at"]).astimezone(timezone.utc).timestamp() * 1000) - 60_000
+                    await asyncio.sleep(0.4)
+                    exact_usdt, trade_px = await self.demo.fetch_symbol_realized_pnl(row["symbol"], created_ms)
+                    if close_px <= 0 and trade_px:
+                        close_px = trade_px
+                except Exception:
+                    pass
             if close_px <= 0:
                 snap = await self.client.fetch_pair_snapshot(row["symbol"])
                 if not snap or snap.last_price <= 0:
                     await self._reply(update.effective_message, "Anlık piyasa fiyatı alınamadı, tekrar deneyin.")
                     return
                 close_px = snap.last_price
-            ev = self.journal.manual_close_signal(sig_id, close_px)
+            if exact_usdt is not None:
+                ev = self.journal.close_signal_exact(sig_id, "MANUAL_CLOSE", exact_usdt, close_price=close_px)
+            else:
+                ev = self.journal.manual_close_signal(sig_id, close_px)
             if not ev:
                 await self._reply(update.effective_message, "Pozisyon kapatılamadı.")
                 return
@@ -1317,6 +1374,224 @@ class ScalpTelegramBot:
                 if cq.message:
                     await self._reply(cq.message, "⚠️ Grafik üretilirken geçici hata oluştu, tekrar deneyin.")
 
+    async def _notify_targets(self, app: Application, targets: set[int], msg: str) -> None:
+        for chat_id in targets:
+            try:
+                sent_m = await app.bot.send_message(chat_id=chat_id, text=msg, parse_mode=ParseMode.HTML)
+                self._remember_msg(chat_id, sent_m.message_id)
+            except Exception as exc:
+                _log(f"Takipçi mesaj hatası ({chat_id}): {exc}")
+
+    @staticmethod
+    def _has_stop_loss_order(trigger_orders: list[dict[str, Any]], expected_sl_id: str) -> bool:
+        for o in trigger_orders:
+            oid = str(o.get("id") or (o.get("info") or {}).get("algoId") or (o.get("info") or {}).get("orderId") or "")
+            if expected_sl_id and oid == expected_sl_id:
+                return True
+            otype = str(o.get("type") or (o.get("info") or {}).get("orderType") or (o.get("info") or {}).get("type") or "").upper()
+            if "STOP" in otype and "TAKE_PROFIT" not in otype:
+                return True
+        return False
+
+    async def _reconcile_demo_positions(self, app: Application, now_utc: datetime | None = None) -> int:
+        """Tracks demo-backed signals strictly from Binance Demo exchange state (never mainnet OHLCV)."""
+        if not (self.demo.is_configured and self.demo.has_allowed_users):
+            return 0
+        demo_open_rows = [
+            r for r in self.journal.get_open_signals() if self.journal.get_signal_meta(r).get("demo")
+        ]
+        if not demo_open_rows:
+            return 0
+
+        dsnap = await self.demo.fetch_account_snapshot()
+        live_by_sym = {p.symbol: p for p in dsnap.positions}
+        targets = self._known_chats or self.settings.allowed_user_ids
+        now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        updates = 0
+
+        for r in demo_open_rows:
+            sig_id = int(r["id"])
+            sym = str(r["symbol"])
+            direction = str(r["direction"])
+            meta = self.journal.get_signal_meta(r)
+            try:
+                created = datetime.fromisoformat(r["created_at"]).astimezone(timezone.utc)
+            except Exception:
+                created = now
+            age_sec = (now - created).total_seconds()
+            pos = live_by_sym.get(sym)
+
+            if pos is None:
+                if age_sec < 90:
+                    continue
+                await self.demo.cancel_symbol_orders(sym, only_if_flat=True)
+                await asyncio.sleep(0.3)
+                created_ms = int(created.timestamp() * 1000) - 60_000
+                net_u, close_px = await self.demo.fetch_symbol_realized_pnl(sym, created_ms)
+                ev_r: dict[str, Any] | None = None
+                exact_lbl = "Gerçekleşen (Demo)"
+                if net_u is not None:
+                    risk_u = max(1e-9, float(r.get("risk_usdt") or 1.0))
+                    ratio = net_u / risk_u
+                    status = "TP" if ratio >= 0.30 else ("BE" if ratio > -0.25 else "SL")
+                    ev_r = self.journal.close_signal_exact(sig_id, status, net_u, close_price=close_px, now_utc=now)
+                else:
+                    px = close_px or float(r["entry"])
+                    if px == float(r["entry"]):
+                        try:
+                            ps = await self.client.fetch_pair_snapshot(sym)
+                            if ps and ps.last_price > 0:
+                                px = ps.last_price
+                        except Exception:
+                            pass
+                    ev_r = self.journal.manual_close_signal(sig_id, px, now_utc=now)
+                    exact_lbl = "Tahmini"
+                if ev_r:
+                    updates += 1
+                    pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+                    st_tr = STATUS_LABELS_TR.get(ev_r["new_status"], ev_r["new_status"])
+                    px_txt = f" @ <code>{self.client.format_price(sym, ev_r['close_price'])}</code>" if ev_r.get("close_price") else ""
+                    msg = (
+                        f"🧪 <b>Demo Pozisyon Kapandı (#{sig_id})</b>\n"
+                        f"• <b>{html.escape(sym)}</b> ({direction}){px_txt}\n"
+                        f"• Durum: <b>{html.escape(st_tr)}</b> — Kalan emirler temizlendi.\n"
+                        f"• {exact_lbl}: <b>{ev_r['realized_r']:+.2f}R</b> (<b>{ev_r['realized_usdt']:+.2f}$</b>) | "
+                        f"Kasa: <b>${pf['current_equity']:,.2f}</b>"
+                    )
+                    await self._notify_targets(app, targets, msg)
+                continue
+
+            exit_mode = str(meta.get("exit_mode", "PARTIAL"))
+            default_exp = (
+                self.settings.signal_expiry_hours_tbe
+                if exit_mode == "TBE"
+                else (self.settings.signal_expiry_hours_1h if meta.get("signal_tf") == "1h" else self.settings.signal_expiry_hours)
+            )
+            exp_h = int(meta.get("expiry_hours") or default_exp)
+            if age_sec >= exp_h * 3600:
+                ok_c, fill_px, err_c = await self.demo.close_symbol_position(sym, client_tag=f"e{sig_id}")
+                if ok_c:
+                    await asyncio.sleep(0.3)
+                    created_ms = int(created.timestamp() * 1000) - 60_000
+                    net_u, trade_px = await self.demo.fetch_symbol_realized_pnl(sym, created_ms)
+                    use_px = fill_px or trade_px or pos.mark_price or float(r["entry"])
+                    ev_e = (
+                        self.journal.close_signal_exact(sig_id, "EXPIRED", net_u, close_price=use_px, now_utc=now)
+                        if net_u is not None
+                        else self.journal.manual_close_signal(sig_id, use_px, now_utc=now)
+                    )
+                    if ev_e:
+                        updates += 1
+                        pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+                        await self._notify_targets(
+                            app,
+                            targets,
+                            f"⏱️ <b>Demo Pozisyon Süre Dolumu (#{sig_id})</b>\n"
+                            f"• <b>{html.escape(sym)}</b> ({direction}) {exp_h}s doldu, piyasa ile kapatıldı.\n"
+                            f"• Sonuç: <b>{ev_e['realized_r']:+.2f}R</b> (<b>{ev_e['realized_usdt']:+.2f}$</b>) | "
+                            f"Kasa: <b>${pf['current_equity']:,.2f}</b>",
+                        )
+                else:
+                    _log(f"Demo expiry kapatma hatası (#{sig_id} {sym}): {err_c}")
+                continue
+
+            if age_sec >= 90:
+                trg_orders = await self.demo.fetch_symbol_open_trigger_orders(sym)
+                exp_sl_id = str(meta.get("demo_sl_id") or "")
+                if not self._has_stop_loss_order(trg_orders, exp_sl_id):
+                    want_sl = float(meta.get("demo_sl_price") or r["sl"])
+                    ok_r, new_id, placed_px, err_r = await self.demo.ensure_stop_loss(
+                        sym, direction, want_sl, pos.contracts, client_tag=f"slr{sig_id}"
+                    )
+                    if ok_r:
+                        updates += 1
+                        self.journal.update_signal_meta(sig_id, {"demo_sl_id": new_id, "demo_sl_price": placed_px})
+                        await self._notify_targets(
+                            app,
+                            targets,
+                            f"⚠️ <b>Eksik Demo SL Yeniden Kuruldu (#{sig_id})</b>\n"
+                            f"• <b>{html.escape(sym)}</b> ({direction}) → <code>{self.client.format_price(sym, placed_px)}</code>",
+                        )
+                    else:
+                        await self._notify_targets(
+                            app,
+                            targets,
+                            f"🚨 <b>KRİTİK: Demo SL Eksik ve Kurulamadı (#{sig_id})</b>\n"
+                            f"• <b>{html.escape(sym)}</b> ({direction}): <code>{html.escape(err_r)}</code>",
+                        )
+
+            if exit_mode == "TBE" and r["status"] == "OPEN" and not meta.get("demo_be_moved"):
+                be_trig = float(meta.get("be_trigger_price") or 0.0)
+                entry_v = float(meta.get("demo_avg_price") or r["entry"])
+                cost = float(meta.get("round_trip_cost_pct", 0.0013))
+                be_sl = float(
+                    meta.get("sl_after_tp1")
+                    or (entry_v * (1.0 + cost) if direction == "LONG" else entry_v * (1.0 - cost))
+                )
+                if be_trig > 0:
+                    try:
+                        df1h = await self.client.fetch_ohlcv_df(sym, "1h", limit=4, use_cache=True)
+                        if len(df1h) >= 2:
+                            bar = df1h.iloc[-2]
+                            bar_ts_str = str(bar.name)
+                            if bar_ts_str != str(meta.get("demo_be_last_bar") or ""):
+                                bar_open = bar.name.to_pydatetime()
+                                if bar_open.tzinfo is None:
+                                    bar_open = bar_open.replace(tzinfo=timezone.utc)
+                                bar_close = bar_open + timedelta(hours=1)
+                                if bar_close > created:
+                                    self.journal.update_signal_meta(sig_id, {"demo_be_last_bar": bar_ts_str})
+                                    hi, lo, cl = float(bar["high"]), float(bar["low"]), float(bar["close"])
+                                    reached = (hi >= be_trig) if direction == "LONG" else (lo <= be_trig)
+                                    safe_cl = (cl > be_sl) if direction == "LONG" else (cl < be_sl)
+                                    mark_ok = (pos.mark_price > be_sl) if direction == "LONG" else (pos.mark_price < be_sl)
+                                    if reached and safe_cl and (pos.mark_price <= 0 or mark_ok):
+                                        old_sl_px = float(meta.get("demo_sl_price") or r["sl"])
+                                        ok_sl, new_sl_id, _ = await self.demo.replace_stop_loss(
+                                            sym, direction, be_sl, str(meta.get("demo_sl_id") or ""),
+                                            client_tag=f"be{sig_id}", old_sl_price=old_sl_px,
+                                        )
+                                        if ok_sl:
+                                            updates += 1
+                                            self.journal.mark_signal_status(sig_id, "BE_TRAIL")
+                                            self.journal.update_signal_meta(
+                                                sig_id,
+                                                {"demo_be_moved": True, "demo_sl_id": new_sl_id, "demo_sl_price": be_sl},
+                                            )
+                                            await self._notify_targets(
+                                                app,
+                                                targets,
+                                                f"🛡️ <b>Demo SL Başabaşa Taşındı (#{sig_id})</b>\n"
+                                                f"• <b>{html.escape(sym)}</b> ({direction}) +1R görüldü.\n"
+                                                f"• Yeni SL (Mark): <code>{self.client.format_price(sym, be_sl)}</code>",
+                                            )
+                                        elif new_sl_id:
+                                            self.journal.update_signal_meta(sig_id, {"demo_sl_id": new_sl_id})
+                    except Exception as exc:
+                        _log(f"Demo BE kontrol hatası (#{sig_id} {sym}): {exc}")
+
+            if exit_mode == "PARTIAL" and r["status"] == "OPEN":
+                init_qty = float(meta.get("demo_init_qty") or meta.get("demo_filled_qty") or 0.0)
+                if init_qty > 0 and pos.contracts < init_qty * 0.85:
+                    new_sl = float(meta.get("sl_after_tp1") or r["entry"])
+                    old_sl_px = float(meta.get("demo_sl_price") or r["sl"])
+                    ok_sl, new_sl_id, _ = await self.demo.replace_stop_loss(
+                        sym, direction, new_sl, str(meta.get("demo_sl_id") or ""),
+                        client_tag=f"t{sig_id}", old_sl_price=old_sl_px,
+                    )
+                    if ok_sl:
+                        updates += 1
+                        self.journal.mark_signal_status(sig_id, "TP1_TRAIL")
+                        self.journal.update_signal_meta(sig_id, {"demo_sl_id": new_sl_id, "demo_sl_price": new_sl})
+                        await self._notify_targets(
+                            app,
+                            targets,
+                            f"🔔 <b>Demo TP1 Doldu — SL Taşındı (#{sig_id})</b>\n"
+                            f"• <b>{html.escape(sym)}</b> ({direction}) kalan: <code>{pos.contracts}</code>\n"
+                            f"• Yeni SL: <code>{self.client.format_price(sym, new_sl)}</code>",
+                        )
+        return updates
+
     async def _tracker_loop(self, app: Application) -> None:
         while True:
             try:
@@ -1325,110 +1600,29 @@ class ScalpTelegramBot:
                     self.client,
                     expiry_hours=self.settings.signal_expiry_hours,
                     expiry_hours_1h=self.settings.signal_expiry_hours_1h,
+                    include_demo=False,
                 )
                 if events:
-                    _log(f"Takipçi: {len(events)} pozisyon güncellemesi")
+                    _log(f"Takipçi (kağıt): {len(events)} pozisyon güncellemesi")
                     pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
                     targets = self._known_chats or self.settings.allowed_user_ids
                     for ev in events:
-                        demo_sync_note = ""
-                        row = self.journal.get_signal_by_id(int(ev["id"]))
-                        meta = self.journal.get_signal_meta(row)
-                        if meta.get("demo") and self.demo.is_configured:
-                            if ev["closed"]:
-                                if ev["new_status"] == "EXPIRED":
-                                    ok_c, _, err_c = await self.demo.close_symbol_position(ev["symbol"], client_tag=f"e{ev['id']}")
-                                    demo_sync_note = "\n🧪 Demo pozisyon süre dolumuyla kapatıldı." if ok_c else f"\n⚠️ Demo kapatma hatası: {html.escape(err_c)}"
-                                else:
-                                    await self.demo.cancel_symbol_orders(ev["symbol"])
-                                    demo_sync_note = "\n🧪 Demo kalan SL/TP emirleri temizlendi."
-                            elif ev["new_status"] in ("TP1_TRAIL", "TP2_BE") and row is not None:
-                                entry_v = float(row["entry"])
-                                cost = float(meta.get("round_trip_cost_pct", 0.0013))
-                                new_sl = (
-                                    float(meta.get("sl_after_tp1", entry_v))
-                                    if ev["new_status"] == "TP1_TRAIL"
-                                    else (entry_v * (1.0 + cost) if ev["direction"] == "LONG" else entry_v * (1.0 - cost))
-                                )
-                                old_sl_px = float(meta.get("demo_sl_price") or row["sl"])
-                                ok_sl, new_sl_id, err_sl = await self.demo.replace_stop_loss(
-                                    ev["symbol"],
-                                    ev["direction"],
-                                    new_sl,
-                                    str(meta.get("demo_sl_id") or ""),
-                                    client_tag=f"t{ev['id']}",
-                                    old_sl_price=old_sl_px,
-                                )
-                                if ok_sl:
-                                    self.journal.update_signal_meta(
-                                        int(ev["id"]), {"demo_sl_id": new_sl_id, "demo_sl_price": new_sl}
-                                    )
-                                    demo_sync_note = f"\n🧪 Demo SL taşındı → <code>{self.client.format_price(ev['symbol'], new_sl)}</code>"
-                                else:
-                                    if new_sl_id:
-                                        self.journal.update_signal_meta(int(ev["id"]), {"demo_sl_id": new_sl_id})
-                                    icon = "🚨" if "KRİTİK" in err_sl else "⚠️"
-                                    demo_sync_note = f"\n{icon} Demo SL taşınamadı: {html.escape(err_sl)}"
-
                         st_tr = STATUS_LABELS_TR.get(ev["new_status"], ev["new_status"])
                         msg = (
                             f"🔔 <b>Pozisyon Güncellemesi (#{ev['id']})</b>\n"
                             f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']})\n"
                             f"• Durum: <b>{html.escape(st_tr)}</b>\n"
                             f"• Gerçekleşen: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
-                            f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>{demo_sync_note}"
+                            f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>"
                         )
-                        for chat_id in targets:
-                            try:
-                                sent_m = await app.bot.send_message(chat_id=chat_id, text=msg, parse_mode=ParseMode.HTML)
-                                self._remember_msg(chat_id, sent_m.message_id)
-                            except Exception as exc:
-                                _log(f"Takipçi mesaj hatası ({chat_id}): {exc}")
+                        await self._notify_targets(app, targets, msg)
 
-                # Reconcile open demo-backed journal rows with actual Binance Demo positions
-                if self.demo.is_configured and self.demo.has_allowed_users:
-                    demo_open_rows = [
-                        r for r in self.journal.get_open_signals() if self.journal.get_signal_meta(r).get("demo")
-                    ]
-                    if demo_open_rows:
-                        try:
-                            dsnap = await self.demo.fetch_account_snapshot()
-                            live_syms = {p.symbol for p in dsnap.positions}
-                            targets = self._known_chats or self.settings.allowed_user_ids
-                            now_utc = datetime.now(timezone.utc)
-                            for r in demo_open_rows:
-                                try:
-                                    created = datetime.fromisoformat(r["created_at"]).astimezone(timezone.utc)
-                                    if (now_utc - created).total_seconds() < 90:
-                                        continue
-                                except Exception:
-                                    pass
-                                if r["symbol"] not in live_syms:
-                                    await self.demo.cancel_symbol_orders(r["symbol"])
-                                    px = float(r["entry"])
-                                    try:
-                                        ps = await self.client.fetch_pair_snapshot(r["symbol"])
-                                        if ps and ps.last_price > 0:
-                                            px = ps.last_price
-                                    except Exception:
-                                        pass
-                                    ev_r = self.journal.manual_close_signal(int(r["id"]), px)
-                                    if ev_r:
-                                        pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
-                                        msg = (
-                                            f"🧪 <b>Demo Pozisyon Borsada Kapandı (#{r['id']})</b>\n"
-                                            f"• <b>{html.escape(r['symbol'])}</b> ({r['direction']}) — Kalan emirler temizlendi.\n"
-                                            f"• Tahmini: <b>{ev_r['realized_r']:+.2f}R</b> ({ev_r['realized_usdt']:+.2f}$) | "
-                                            f"Kasa: <b>${pf['current_equity']:,.2f}</b>"
-                                        )
-                                        for chat_id in targets:
-                                            try:
-                                                sm = await app.bot.send_message(chat_id=chat_id, text=msg, parse_mode=ParseMode.HTML)
-                                                self._remember_msg(chat_id, sm.message_id)
-                                            except Exception:
-                                                pass
-                        except Exception as exc:
-                            _log(f"Demo pozisyon senkron hatası: {exc}")
+                try:
+                    d_upd = await self._reconcile_demo_positions(app)
+                    if d_upd:
+                        _log(f"Takipçi (demo): {d_upd} pozisyon güncellemesi")
+                except Exception as exc:
+                    _log(f"Demo pozisyon senkron hatası: {exc}")
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -1449,11 +1643,17 @@ class ScalpTelegramBot:
                     continue
 
                 t_scan = time.monotonic()
+                allowed_syms: set[str] | None = None
+                if self._demo_ready(require_auto=True) and self.settings.demo_filter_unsupported_pairs:
+                    if not self.demo.is_connected:
+                        await self.demo.connect()
+                    allowed_syms = self.demo.supported_symbols() or None
                 async with self.scan_lock:
                     output = await scan_universe(
                         self.client,
                         self.settings,
                         liq_tracker=self.liq_tracker if self.settings.enable_liq_stream else None,
+                        allowed_symbols=allowed_syms,
                     )
                 scan_dt = time.monotonic() - t_scan
                 if output.heatmap is not None and output.heatmap.total_pairs > 0:
@@ -1499,7 +1699,7 @@ class ScalpTelegramBot:
                         bar_key = (plan.symbol, plan.setup_type)
                         if self._notified_1h_bars.get(bar_key) == plan.signal_bar_ts:
                             continue
-                        if self.journal.has_recent_signal(plan.symbol, minutes=60):
+                        if self.journal.has_recent_signal(plan.symbol, minutes=self.settings.auto_scan_cooldown_1h_hours * 60):
                             continue
                     else:
                         last_ts = self._last_notified.get(plan.symbol, 0.0)

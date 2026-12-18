@@ -19,30 +19,38 @@ class Settings(BaseSettings):
 
     min_sl_pct: float = 0.0065
     max_sl_pct: float = 0.035
-    max_sl_pct_1h: float = 0.065
+    max_sl_pct_1h: float = 0.075
     min_net_rr_tp2: float = 1.25
     max_fee_to_sl_ratio: float = 0.30
     max_spread_pct: float = 0.0005
     min_adx_15m: float = 20.0
     min_signal_score: int = 72
     signal_expiry_hours: int = 12
-    signal_expiry_hours_1h: int = 24
+    signal_expiry_hours_1h: int = 36
+    signal_expiry_hours_tbe: int = 48
+    tbe_be_trigger_r: float = 1.0
+    tbe_tp_r: float = 3.0
 
     db_path: str = "data/signals.db"
     ohlcv_cache_ttl_sec: int = 30
 
     auto_scan_enabled: bool = True
     auto_scan_cooldown_min: int = 30
-    auto_scan_max_alerts_per_cycle: int = 3
+    auto_scan_cooldown_1h_hours: int = 4
+    auto_scan_max_alerts_per_cycle: int = 4
     max_open_positions: int = 4
     max_same_direction_positions: int = 2
     daily_loss_limit_r: float = 3.0
 
+    enable_setup_a_pullback: bool = False
     enable_setup_b_reversal: bool = False
     enable_setup_c_breakout: bool = False
     enable_setup_d_crowded_squeeze: bool = True
     enable_setup_e_long_liq_flush: bool = True
     enable_setup_f_oi_breakout: bool = False
+    enable_setup_asia_bo: bool = True
+    enable_setup_sqz_bo: bool = True
+    enable_setup_rsi_hook: bool = True
     enable_rsi_heatmap_filter: bool = True
     rsi_heatmap_1h_min_pct: float = 60.0
     rsi_heatmap_15m_max_pct: float = 55.0
@@ -60,6 +68,7 @@ class Settings(BaseSettings):
     demo_execution_mode: str = "manual"
     demo_max_price_deviation_pct: float = 0.005
     demo_max_notional_usdt: float = 2000.0
+    demo_filter_unsupported_pairs: bool = True
 
     @property
     def allowed_user_ids(self) -> set[int]:
