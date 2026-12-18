@@ -503,8 +503,9 @@ class BinanceDemoExecutor:
         new_sl: float,
         old_sl_id: str = "",
         client_tag: str = "trl",
+        old_sl_price: float = 0.0,
     ) -> tuple[bool, str, str]:
-        """Cancels old SL trigger order and places a tighter SL on Binance Demo."""
+        """Cancels old SL trigger order and places a tighter SL; restores old_sl_price if replacement fails."""
         try:
             self._assert_demo_only()
         except Exception as exc:
@@ -521,13 +522,28 @@ class BinanceDemoExecutor:
                 mark = await self._get_mark_price(symbol)
                 if mark > 0 and ((direction == "LONG" and new_sl >= mark) or (direction == "SHORT" and new_sl <= mark)):
                     return False, "", "Yeni SL anlık mark fiyatını geçmiş; taşınmadı"
+                cancelled_old = False
                 if old_sl_id:
                     try:
                         await self.exchange.cancel_order(old_sl_id, symbol, params={"trigger": True})
+                        cancelled_old = True
                     except Exception:
                         pass
                 sl_id, _, err = await self._place_stop_loss_unlocked(symbol, direction, new_sl, qty, client_tag)
                 if err:
+                    if cancelled_old and old_sl_price > 0:
+                        rest_id, _, rest_err = await self._place_stop_loss_unlocked(
+                            symbol, direction, old_sl_price, qty, f"{client_tag}r"
+                        )
+                        if not rest_err:
+                            return False, rest_id, f"Yeni SL kurulamadı ({err}); eski SL geri yüklendi."
+                        return (
+                            False,
+                            "",
+                            f"KRİTİK: Eski SL iptal edildi, yeni ({err}) ve eski ({rest_err}) SL kurulamadı! Pozisyonu kontrol edin.",
+                        )
+                    if cancelled_old:
+                        return False, "", f"KRİTİK: Eski SL iptal edildi, yeni SL kurulamadı ({err})! Pozisyonu kontrol edin."
                     return False, "", err
                 return True, sl_id, ""
             except Exception as exc:

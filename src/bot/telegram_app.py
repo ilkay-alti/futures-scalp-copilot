@@ -333,6 +333,7 @@ class ScalpTelegramBot:
                 "demo": True,
                 "demo_entry_id": rc.entry_order_id,
                 "demo_sl_id": rc.sl_order_id,
+                "demo_sl_price": rc.sl_price,
                 "demo_tp_ids": rc.tp_order_ids,
                 "demo_filled_qty": rc.filled_qty,
                 "demo_avg_price": rc.avg_price,
@@ -1014,39 +1015,40 @@ class ScalpTelegramBot:
             await update.effective_message.reply_text("Kullanım: <code>/close 1</code>", parse_mode=ParseMode.HTML)
             return
         sig_id = int(args[0])
-        row = self.journal.get_signal_by_id(sig_id)
-        if not row or row["closed_at"] is not None or row.get("decision") != "APPROVED":
-            await update.effective_message.reply_text(f"#{sig_id} numaralı açık pozisyon bulunamadı.")
-            return
-        close_px = 0.0
-        demo_note = ""
-        if self.journal.get_signal_meta(row).get("demo") and self.demo.is_configured:
-            ok, fill_px, err = await self.demo.close_symbol_position(row["symbol"], client_tag=f"c{sig_id}")
-            if not ok:
-                await self._reply(update.effective_message, f"❌ Demo pozisyon kapatılamadı: <code>{html.escape(err)}</code>", parse_mode=ParseMode.HTML)
+        async with self._action_lock:
+            row = self.journal.get_signal_by_id(sig_id)
+            if not row or row["closed_at"] is not None or row.get("decision") != "APPROVED":
+                await self._reply(update.effective_message, f"#{sig_id} numaralı açık pozisyon bulunamadı.")
                 return
-            close_px = fill_px
-            demo_note = " (Demo)"
-        if close_px <= 0:
-            snap = await self.client.fetch_pair_snapshot(row["symbol"])
-            if not snap or snap.last_price <= 0:
-                await update.effective_message.reply_text("Anlık piyasa fiyatı alınamadı, tekrar deneyin.")
+            close_px = 0.0
+            demo_note = ""
+            if self.journal.get_signal_meta(row).get("demo") and self.demo.is_configured:
+                ok, fill_px, err = await self.demo.close_symbol_position(row["symbol"], client_tag=f"c{sig_id}")
+                if not ok:
+                    await self._reply(update.effective_message, f"❌ Demo pozisyon kapatılamadı: <code>{html.escape(err)}</code>", parse_mode=ParseMode.HTML)
+                    return
+                close_px = fill_px
+                demo_note = " (Demo)"
+            if close_px <= 0:
+                snap = await self.client.fetch_pair_snapshot(row["symbol"])
+                if not snap or snap.last_price <= 0:
+                    await self._reply(update.effective_message, "Anlık piyasa fiyatı alınamadı, tekrar deneyin.")
+                    return
+                close_px = snap.last_price
+            ev = self.journal.manual_close_signal(sig_id, close_px)
+            if not ev:
+                await self._reply(update.effective_message, "Pozisyon kapatılamadı.")
                 return
-            close_px = snap.last_price
-        ev = self.journal.manual_close_signal(sig_id, close_px)
-        if not ev:
-            await update.effective_message.reply_text("Pozisyon kapatılamadı.")
-            return
-        pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
-        p = self.client.format_price(ev["symbol"], close_px)
-        await self._reply(
-            update.effective_message,
-            f"🛑 <b>Pozisyon Manuel Kapatıldı{demo_note} (#{sig_id})</b>\n"
-            f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']}) @ <code>{p}</code>\n"
-            f"• Sonuç: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
-            f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>",
-            parse_mode=ParseMode.HTML,
-        )
+            pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+            p = self.client.format_price(ev["symbol"], close_px)
+            await self._reply(
+                update.effective_message,
+                f"🛑 <b>Pozisyon Manuel Kapatıldı{demo_note} (#{sig_id})</b>\n"
+                f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']}) @ <code>{p}</code>\n"
+                f"• Sonuç: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
+                f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>",
+                parse_mode=ParseMode.HTML,
+            )
 
     async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.callback_query:
@@ -1268,14 +1270,25 @@ class ScalpTelegramBot:
                                     if ev["new_status"] == "TP1_TRAIL"
                                     else (entry_v * (1.0 + cost) if ev["direction"] == "LONG" else entry_v * (1.0 - cost))
                                 )
+                                old_sl_px = float(meta.get("demo_sl_price") or row["sl"])
                                 ok_sl, new_sl_id, err_sl = await self.demo.replace_stop_loss(
-                                    ev["symbol"], ev["direction"], new_sl, str(meta.get("demo_sl_id") or ""), client_tag=f"t{ev['id']}"
+                                    ev["symbol"],
+                                    ev["direction"],
+                                    new_sl,
+                                    str(meta.get("demo_sl_id") or ""),
+                                    client_tag=f"t{ev['id']}",
+                                    old_sl_price=old_sl_px,
                                 )
                                 if ok_sl:
-                                    self.journal.update_signal_meta(int(ev["id"]), {"demo_sl_id": new_sl_id})
+                                    self.journal.update_signal_meta(
+                                        int(ev["id"]), {"demo_sl_id": new_sl_id, "demo_sl_price": new_sl}
+                                    )
                                     demo_sync_note = f"\n🧪 Demo SL taşındı → <code>{self.client.format_price(ev['symbol'], new_sl)}</code>"
                                 else:
-                                    demo_sync_note = f"\n⚠️ Demo SL taşınamadı: {html.escape(err_sl)}"
+                                    if new_sl_id:
+                                        self.journal.update_signal_meta(int(ev["id"]), {"demo_sl_id": new_sl_id})
+                                    icon = "🚨" if "KRİTİK" in err_sl else "⚠️"
+                                    demo_sync_note = f"\n{icon} Demo SL taşınamadı: {html.escape(err_sl)}"
 
                         st_tr = STATUS_LABELS_TR.get(ev["new_status"], ev["new_status"])
                         msg = (
@@ -1302,7 +1315,14 @@ class ScalpTelegramBot:
                             dsnap = await self.demo.fetch_account_snapshot()
                             live_syms = {p.symbol for p in dsnap.positions}
                             targets = self._known_chats or self.settings.allowed_user_ids
+                            now_utc = datetime.now(timezone.utc)
                             for r in demo_open_rows:
+                                try:
+                                    created = datetime.fromisoformat(r["created_at"]).astimezone(timezone.utc)
+                                    if (now_utc - created).total_seconds() < 90:
+                                        continue
+                                except Exception:
+                                    pass
                                 if r["symbol"] not in live_syms:
                                     await self.demo.cancel_symbol_orders(r["symbol"])
                                     px = float(r["entry"])
