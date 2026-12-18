@@ -307,3 +307,50 @@ def test_journal_kv_settings_and_1h_expiry_bar_limit(tmp_path: Path) -> None:
     assert seen_limits and seen_limits[0] >= 300
     assert events == []
     assert len(j.get_open_signals()) == 1
+
+
+def test_journal_manual_close_uses_adaptive_tp_weights_and_trail_fee(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    j = SignalJournal(db_path=str(tmp_path / "m.db"))
+    t0 = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    plan_50 = replace(_sample_plan("SOL/USDT:USDT", "LONG"), tp_weights=(0.5, 0.5, 0.0))
+    sid = j.add_signal(plan_50, created_at=t0)
+    # Trigger TP1 at bar 1
+    bars = pd.DataFrame(
+        {
+            "open": [100.0, 100.2, 101.2],
+            "high": [100.5, 101.5, 101.3],
+            "low": [99.8, 100.1, 101.0],
+            "close": [100.2, 101.2, 101.1],
+            "volume": [1000.0, 1000.0, 1000.0],
+        },
+        index=pd.date_range(t0, periods=3, freq="5min"),
+    )
+    ev_tp1 = j.evaluate_signal_with_bars(j.get_open_signals()[0], bars, now_utc=t0 + timedelta(minutes=15))
+    assert ev_tp1 is not None and ev_tp1["new_status"] == "TP1_TRAIL"
+    prior_r = ev_tp1["realized_r"]
+    # Manual close remaining 50% (NOT 60%) at 101.0
+    ev_mc = j.manual_close_signal(sid, close_price=101.0, now_utc=t0 + timedelta(minutes=16))
+    assert ev_mc is not None
+    cost = plan_50.round_trip_cost_pct
+    sl_pct = plan_50.sl_pct
+    leg_r = (0.01 - cost) / (sl_pct + cost)
+    assert abs(ev_mc["realized_r"] - round(prior_r + 0.5 * leg_r, 4)) < 1e-4
+
+    # Verify TP1_TRAIL stop-out includes round-trip fee (strictly worse than raw -0.35R)
+    sid2 = j.add_signal(_sample_plan("ETH/USDT:USDT", "LONG"), created_at=t0)
+    bars_tr = pd.DataFrame(
+        {
+            "open": [100.0, 100.2, 101.0, 99.7],
+            "high": [100.5, 101.5, 101.1, 99.8],
+            "low": [99.8, 100.1, 99.60, 99.6],
+            "close": [100.2, 101.0, 99.7, 99.7],
+            "volume": [1000.0, 1000.0, 1000.0, 1000.0],
+        },
+        index=pd.date_range(t0, periods=4, freq="5min"),
+    )
+    row2 = [r for r in j.get_open_signals() if r["id"] == sid2][0]
+    ev_tr = j.evaluate_signal_with_bars(row2, bars_tr, now_utc=t0 + timedelta(minutes=20))
+    assert ev_tr is not None and ev_tr["closed"] is True
+    assert ev_tr["realized_r"] < round(0.4 * plan_50.net_rr_tp1 + 0.6 * (-0.35), 4)

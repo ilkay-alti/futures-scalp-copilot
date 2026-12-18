@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import html
+import json
 import math
 import time
 import uuid
@@ -41,9 +42,10 @@ BOT_COMMANDS = [
     BotCommand("portfoy", "Kasa gidişatı, net PnL ($) ve son işlemler"),
     BotCommand("open", "Açık onaylı pozisyonları ve hedefleri listele"),
     BotCommand("watch", "5d oto-tarama durumu | /watch on veya off"),
-    BotCommand("risk", "Kasa ve risk ayarla | Örn: /risk 100 2.0"),
+    BotCommand("risk", "Kasa ve risk ayarla | Örn: /risk 100 1.0"),
     BotCommand("close", "Açık pozisyonu kapat | Örn: /close 1"),
     BotCommand("stats", "Kurulum bazlı kazanma oranı ve R istatistiği"),
+    BotCommand("durum", "Bot sağlığı, aktif kurulumlar ve son tarama"),
     BotCommand("clear", "Sohbetteki bot mesajlarını temizle"),
     BotCommand("help", "Tüm komutların açıklama ve kullanım rehberi"),
 ]
@@ -95,11 +97,16 @@ def _short_sym(sym: str) -> str:
     return sym.split(":")[0].replace("/USDT", "")
 
 
-def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str]) -> str:
+def format_signal_card_tr(
+    plan: TradePlan,
+    price_fmt: Callable[[str, float], str],
+    amount_fmt: Callable[[str, float], str] | None = None,
+) -> str:
     dir_emoji = "🟢" if plan.direction == "LONG" else "🔴"
     dir_tr = "LONG (ALIŞ)" if plan.direction == "LONG" else "SHORT (SATIŞ)"
     p = lambda val: price_fmt(plan.symbol, val)
     qty = plan.quantity_coin if plan.quantity_coin > 0 else (plan.notional_usdt / max(1e-9, plan.entry_price))
+    qty_txt = amount_fmt(plan.symbol, qty) if amount_fmt is not None else _fmt_qty(qty)
 
     oi_parts: list[str] = []
     if plan.oi_delta_15m_pct is not None and plan.signal_tf != "1h":
@@ -141,6 +148,11 @@ def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str
         else ""
     )
 
+    exec_hint = (
+        "Hızlı kırılım/tasfiye kurulumu: Giriş Bölgesinden Limit veya düşük kaymalı Piyasa emri kullanılabilir."
+        if plan.setup_type in ("LONG_LIQ_FLUSH", "OI_EXPANSION_BREAKOUT")
+        else "Komisyon tasarrufu için mümkünse Giriş Bölgesinden Limit (Post-Only) kullanın."
+    )
     tf_tr = _fmt_tf_tr(plan.signal_tf)
     return (
         f"{dir_emoji} <b>{html.escape(plan.symbol)}</b> — <b>{dir_tr}</b> [{tf_tr}]\n"
@@ -151,9 +163,9 @@ def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str
         f"{tp1_line}{tp2_line}{tp3_line}"
         f"📐 <b>Kâr Al Planı:</b> {html.escape(plan.tp_split_label_tr)}\n\n"
         f"⚡ <b>Hızlı Emir Bileti (Tek Dokunuş Kopyala):</b>\n"
-        f"• Tutar (USDT): <code>{plan.notional_usdt:.1f}</code> | Miktar: <code>{_fmt_qty(qty)}</code>\n"
+        f"• Tutar (USDT): <code>{plan.notional_usdt:.1f}</code> | Miktar: <code>{qty_txt}</code>\n"
         f"• Kaldıraç: <code>{plan.recommended_leverage}x</code> (İzole) | Teminat: <code>{plan.margin_usdt:.1f}</code> | Risk: ${plan.risk_usdt:,.2f}\n"
-        f"<i>💡 Komisyon tasarrufu için mümkünse Giriş Bölgesinden Limit (Post-Only) kullanın.</i>\n\n"
+        f"<i>💡 {exec_hint}</i>\n\n"
         f"📊 <b>Türev (Coin-OI):</b> Fonlama %{plan.funding_rate * 100:+.4f} | OI: {oi_txt} | Taker: {tr_txt} | Emir: {ob_txt}"
         f"{extra_block}\n"
         f"🌐 <b>BTC Durumu:</b> {html.escape(plan.btc_summary_tr)}\n\n"
@@ -191,8 +203,8 @@ class ScalpTelegramBot:
         self.settings = settings
         self.client = BinanceFuturesClient(cache_ttl_sec=settings.ohlcv_cache_ttl_sec)
         self.journal = SignalJournal(db_path=settings.db_path)
-        self._load_persisted_risk()
         self.scan_lock = asyncio.Lock()
+        self._action_lock = asyncio.Lock()
         self.auto_scan_enabled: bool = settings.auto_scan_enabled
         self._plan_cache: dict[str, tuple[float, TradePlan]] = {}
         self._last_notified: dict[str, float] = {}
@@ -201,13 +213,19 @@ class ScalpTelegramBot:
         self.liq_tracker: LiveLiquidationTracker = LiveLiquidationTracker()
         self._known_chats: set[int] = set()
         self._chat_msg_ids: dict[int, set[int]] = {}
+        self._started_at: float = time.time()
+        self._last_scan_at: float | None = None
+        self._last_scan_summary: str = "Henüz çalışmadı"
         self._tracker_task: asyncio.Task[None] | None = None
         self._autoscan_task: asyncio.Task[None] | None = None
+        self._load_persisted_state()
 
-    def _load_persisted_risk(self) -> None:
+    def _load_persisted_state(self) -> None:
         try:
             eq_raw = self.journal.get_setting("account_equity_usdt")
             rk_raw = self.journal.get_setting("risk_per_trade_pct")
+            auto_raw = self.journal.get_setting("auto_scan_enabled")
+            bars_raw = self.journal.get_setting("notified_1h_bars")
             if eq_raw is not None:
                 eq = float(eq_raw)
                 if eq > 0:
@@ -216,8 +234,41 @@ class ScalpTelegramBot:
                 rk = float(rk_raw)
                 if 0.1 <= rk <= 10.0:
                     self.settings.risk_per_trade_pct = rk
+            if auto_raw in ("true", "false"):
+                self.auto_scan_enabled = auto_raw == "true"
+            if bars_raw:
+                loaded = json.loads(bars_raw)
+                if isinstance(loaded, dict):
+                    for k, v in loaded.items():
+                        if "|" in k and isinstance(v, str):
+                            sym, stype = k.split("|", 1)
+                            self._notified_1h_bars[(sym, stype)] = v
         except Exception as exc:
-            _log(f"Kayıtlı risk ayarı okunamadı: {exc}")
+            _log(f"Kayıtlı ayarlar okunamadı: {exc}")
+
+    def _save_notified_1h_bars(self) -> None:
+        try:
+            if len(self._notified_1h_bars) > 250:
+                items = list(self._notified_1h_bars.items())[-250:]
+                self._notified_1h_bars = dict(items)
+            payload = {f"{s}|{st}": ts for (s, st), ts in self._notified_1h_bars.items()}
+            self.journal.set_setting("notified_1h_bars", json.dumps(payload))
+        except Exception:
+            pass
+
+    def _active_setups_label(self) -> str:
+        active = ["A"]
+        if self.settings.enable_setup_b_reversal:
+            active.append("B")
+        if self.settings.enable_setup_c_breakout:
+            active.append("C")
+        if self.settings.enable_setup_d_crowded_squeeze:
+            active.append("D")
+        if self.settings.enable_setup_e_long_liq_flush:
+            active.append("E")
+        if self.settings.enable_setup_f_oi_breakout:
+            active.append("F")
+        return ", ".join(active)
 
     def _get_fresh_heatmap(self, max_age_sec: float = 300.0) -> RsiHeatmap | None:
         if self._heatmap_cache is None:
@@ -251,15 +302,19 @@ class ScalpTelegramBot:
             return False
         if update.effective_chat:
             self._known_chats.add(update.effective_chat.id)
-            if update.effective_message:
+            if update.effective_message and update.callback_query is None:
                 self._remember_msg(update.effective_chat.id, update.effective_message.message_id)
         return True
 
     def _cache_plan(self, plan: TradePlan) -> str:
         now = time.monotonic()
-        expired = [k for k, (ts, _) in self._plan_cache.items() if now - ts > 3600]
+        expired = [k for k, (ts, _) in self._plan_cache.items() if now - ts > 14400]
         for k in expired:
             del self._plan_cache[k]
+        if len(self._plan_cache) > 200:
+            oldest = sorted(self._plan_cache.items(), key=lambda x: x[1][0])[: len(self._plan_cache) - 200]
+            for k, _ in oldest:
+                del self._plan_cache[k]
         key = uuid.uuid4().hex[:8]
         self._plan_cache[key] = (now, plan)
         return key
@@ -316,7 +371,7 @@ class ScalpTelegramBot:
         msg = (
             "<b>Binance USDT-M Kaldıraçlı Scalp Analiz Botu</b>\n\n"
             "<b>📌 Komutlar ve Kullanım Rehberi:</b>\n"
-            f"• <code>/scan</code> — En hacimli ilk {self.settings.top_n_pairs} pariteyi tarar (A + 1s OI D/E/F)\n"
+            f"• <code>/scan</code> — En hacimli ilk {self.settings.top_n_pairs} pariteyi tarar ({self._active_setups_label()})\n"
             "  <i>Örnek:</i> <code>/scan BTC</code> (tek parite analizi + eleme nedenleri)\n"
             "• <code>/heatmap</code> — 1s/15d RSI ısı haritası, lider-dip fırsatları ve canlı likidasyonlar\n"
             "• <code>/portfoy</code> — Başlangıç/güncel kasa ($), net kâr/zarar ve son işlemler\n"
@@ -328,6 +383,7 @@ class ScalpTelegramBot:
             "• <code>/close</code> — Açık pozisyonu anlık fiyattan manuel kapatır\n"
             "  <i>Örnek:</i> <code>/close 1</code> (#1 numaralı işlemi kapatır)\n"
             "• <code>/stats</code> — Kurulum bazlı (A–F) kazanma oranı ve R istatistiği\n"
+            "• <code>/durum</code> — Bot sağlığı, aktif kurulumlar, WS ve son tarama bilgisi\n"
             "• <code>/clear</code> — Sohbetteki son bot mesajlarını temizler (<code>/temizle</code>)\n"
             "• <code>/help</code> — Bu rehberi ve alt hızlı butonları açar\n\n"
             f"⚙️ <b>Aktif Ayarlar:</b> Kasa <b>${self.settings.account_equity_usdt:,.0f}</b> | "
@@ -459,10 +515,12 @@ class ScalpTelegramBot:
         if args:
             if args[0] in ("on", "ac", "aç", "1", "true"):
                 self.auto_scan_enabled = True
+                self.journal.set_setting("auto_scan_enabled", "true")
             elif args[0] in ("off", "kapat", "0", "false"):
                 self.auto_scan_enabled = False
+                self.journal.set_setting("auto_scan_enabled", "false")
             else:
-                await update.effective_message.reply_text("Kullanım: <code>/watch on</code> veya <code>/watch off</code>", parse_mode=ParseMode.HTML)
+                await self._reply(update.effective_message, "Kullanım: <code>/watch on</code> veya <code>/watch off</code>", parse_mode=ParseMode.HTML)
                 return
 
         now = time.time()
@@ -470,11 +528,40 @@ class ScalpTelegramBot:
         rem_sec = max(1, int(next_run - now))
         mins, secs = divmod(rem_sec, 60)
         state_tr = "🟢 AÇIK" if self.auto_scan_enabled else "🔴 KAPALI"
-        await update.effective_message.reply_text(
+        ws_tr = "🟢 Bağlı" if self.liq_tracker.connected else "🟡 Bağlanıyor"
+        await self._reply(
+            update.effective_message,
             f"📡 <b>Otomatik 5d Tarama:</b> {state_tr}\n"
             f"⏱️ Sonraki 5d mum kapanışı taramasına: <b>{mins} dk {secs} sn</b>\n"
+            f"🎯 Aktif kurulumlar: <b>{self._active_setups_label()}</b> | Canlı Liq WS: {ws_tr}\n"
+            f"🕘 Son tarama: {html.escape(self._last_scan_summary)}\n"
             f"🛡️ Soğuma süresi: {self.settings.auto_scan_cooldown_min} dk | "
             f"Döngü başı maks bildirim: {self.settings.auto_scan_max_alerts_per_cycle}",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update) or not update.effective_message:
+            return
+        up_min = int((time.time() - self._started_at) // 60)
+        up_h, up_m = divmod(up_min, 60)
+        ws_tr = "🟢 Bağlı" if self.liq_tracker.connected else "🟡 Kapalı/Bağlanıyor"
+        hm_tr = "Yok"
+        if self._heatmap_cache is not None:
+            age = int(time.monotonic() - self._heatmap_cache[0])
+            hm_tr = f"{self._heatmap_cache[1].total_pairs} parite ({age} sn önce)"
+        open_cnt = len(self.journal.get_open_signals())
+        await self._reply(
+            update.effective_message,
+            "🩺 <b>Bot Sistem Durumu</b>\n"
+            f"• Çalışma süresi: <b>{up_h}s {up_m}dk</b>\n"
+            f"• Evren: <b>İlk {self.settings.top_n_pairs}</b> (min ${self.settings.min_quote_volume_usdt/1e6:.0f}M hacim)\n"
+            f"• Aktif kurulumlar: <b>{self._active_setups_label()}</b>\n"
+            f"• 5d Seans (<code>A</code>): <b>{self.settings.session_start_utc:02d}:00–{self.settings.session_end_utc:02d}:59 UTC</b> | 1s (<code>D/E/F</code>): <b>7/24</b>\n"
+            f"• Kasa / Risk: <b>${self.settings.account_equity_usdt:,.1f}</b> / <b>%{self.settings.risk_per_trade_pct:.2f}</b>\n"
+            f"• Açık pozisyon: <b>{open_cnt}</b> / {self.settings.max_open_positions}\n"
+            f"• Canlı Liq WS: {ws_tr} | Heatmap önbellek: {hm_tr}\n"
+            f"• Son oto-tarama: {html.escape(self._last_scan_summary)}",
             parse_mode=ParseMode.HTML,
         )
 
@@ -485,7 +572,7 @@ class ScalpTelegramBot:
         if len(args) != 2:
             if update.effective_message:
                 await update.effective_message.reply_text(
-                    "Kullanım: <code>/risk 1000 1.0</code> (Kasa USDT ve Risk %)",
+                    "Kullanım: <code>/risk 100 1.0</code> (Kasa USDT ve Risk %)",
                     parse_mode=ParseMode.HTML,
                 )
             return
@@ -541,7 +628,7 @@ class ScalpTelegramBot:
                 return
 
             key = self._cache_plan(res.plan)
-            text = format_signal_card_tr(res.plan, self.client.format_price)
+            text = format_signal_card_tr(res.plan, self.client.format_price, self.client.format_amount)
             await status_msg.edit_text(
                 text,
                 parse_mode=ParseMode.HTML,
@@ -597,7 +684,7 @@ class ScalpTelegramBot:
         await status_msg.edit_text(header, parse_mode=ParseMode.HTML)
         for plan in output.plans[:5]:
             key = self._cache_plan(plan)
-            card = format_signal_card_tr(plan, self.client.format_price)
+            card = format_signal_card_tr(plan, self.client.format_price, self.client.format_amount)
             await self._reply(
                 update.effective_message,
                 card,
@@ -670,17 +757,30 @@ class ScalpTelegramBot:
             return
         rows = self.journal.get_open_signals()
         if not rows:
-            await update.effective_message.reply_text("Şu an portföyde açık pozisyon bulunmuyor.")
+            await self._reply(update.effective_message, "Şu an portföyde açık pozisyon bulunmuyor.")
             return
         lines = ["📌 <b>Açık Pozisyonlar</b> (Manuel kapama: <code>/close ID</code>)"]
         for r in rows[:15]:
             st_tr = STATUS_LABELS_TR.get(r["status"], r["status"])
             p = lambda v: self.client.format_price(r["symbol"], float(v))
+            try:
+                meta = json.loads(r.get("meta_json") or "{}")
+            except Exception:
+                meta = {}
+            active_sl = float(r["sl"])
+            if r["status"] == "TP1_TRAIL" and meta.get("sl_after_tp1") is not None:
+                active_sl = float(meta["sl_after_tp1"])
+            elif r["status"] == "TP2_BE":
+                cost = float(meta.get("round_trip_cost_pct", 0.0013))
+                entry_v = float(r["entry"])
+                active_sl = entry_v * (1.0 + cost) if r["direction"] == "LONG" else entry_v * (1.0 - cost)
+            r_now = float(r.get("realized_r") or 0.0)
+            r_txt = f" ({r_now:+.2f}R)" if r_now != 0.0 else ""
             lines.append(
                 f"• <b>#{r['id']}</b> {html.escape(r['symbol'])} {r['direction']} ({r['leverage']}x) | "
-                f"Giriş: <code>{p(r['entry'])}</code> | SL: <code>{p(r['sl'])}</code> | "
+                f"Giriş: <code>{p(r['entry'])}</code> | Aktif SL: <code>{p(active_sl)}</code> | "
                 f"TP1: <code>{p(r['tp1'])}</code> | TP2: <code>{p(r['tp2'])}</code> | "
-                f"Durum: {html.escape(st_tr)}"
+                f"Durum: {html.escape(st_tr)}{r_txt}"
             )
         await self._reply(update.effective_message, "\n".join(lines), parse_mode=ParseMode.HTML)
 
@@ -740,39 +840,45 @@ class ScalpTelegramBot:
                 )
                 return
             key = self._cache_plan(res.plan)
-            await cq.edit_message_text(
-                format_signal_card_tr(res.plan, self.client.format_price),
-                parse_mode=ParseMode.HTML,
-                reply_markup=self._plan_keyboard(key, res.plan.symbol),
-            )
+            try:
+                await cq.edit_message_text(
+                    format_signal_card_tr(res.plan, self.client.format_price, self.client.format_amount),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._plan_keyboard(key, res.plan.symbol),
+                )
+            except Exception as exc:
+                if "not modified" not in str(exc).lower():
+                    _log(f"Yenile mesajı güncellenemedi: {exc}")
             return
 
         if action == "close":
-            if not arg.isdigit():
+            async with self._action_lock:
+                if not arg.isdigit():
+                    return
+                sig_id = int(arg)
+                row = self.journal.get_signal_by_id(sig_id)
+                if not row or row["closed_at"] is not None:
+                    if cq.message:
+                        await self._reply(cq.message, f"ℹ️ #{sig_id} numaralı pozisyon zaten kapalı.")
+                    return
+                snap = await self.client.fetch_pair_snapshot(row["symbol"])
+                if not snap or snap.last_price <= 0:
+                    if cq.message:
+                        await self._reply(cq.message, "Anlık fiyat alınamadı, tekrar deneyin.")
+                    return
+                ev = self.journal.manual_close_signal(sig_id, snap.last_price)
+                if ev and cq.message:
+                    pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+                    p = self.client.format_price(ev["symbol"], snap.last_price)
+                    await self._reply(
+                        cq.message,
+                        f"🛑 <b>Pozisyon Manuel Kapatıldı (#{sig_id})</b>\n"
+                        f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']}) @ <code>{p}</code>\n"
+                        f"• Sonuç: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
+                        f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
                 return
-            sig_id = int(arg)
-            row = self.journal.get_signal_by_id(sig_id)
-            if not row or row["closed_at"] is not None:
-                if cq.message:
-                    await cq.message.reply_text(f"ℹ️ #{sig_id} numaralı pozisyon zaten kapalı.")
-                return
-            snap = await self.client.fetch_pair_snapshot(row["symbol"])
-            if not snap or snap.last_price <= 0:
-                if cq.message:
-                    await cq.message.reply_text("Anlık fiyat alınamadı, tekrar deneyin.")
-                return
-            ev = self.journal.manual_close_signal(sig_id, snap.last_price)
-            if ev and cq.message:
-                pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
-                p = self.client.format_price(ev["symbol"], snap.last_price)
-                await cq.message.reply_text(
-                    f"🛑 <b>Pozisyon Manuel Kapatıldı (#{sig_id})</b>\n"
-                    f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']}) @ <code>{p}</code>\n"
-                    f"• Sonuç: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
-                    f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>",
-                    parse_mode=ParseMode.HTML,
-                )
-            return
 
         cached = self._plan_cache.get(arg)
         if not cached:
@@ -782,50 +888,74 @@ class ScalpTelegramBot:
         _, plan = cached
 
         if action in ("approve", "track"):
-            open_now = self.journal.get_open_signals()
-            if any(r["symbol"] == plan.symbol for r in open_now):
-                if cq.message:
-                    await cq.message.reply_text(f"ℹ️ {plan.symbol} için zaten açık bir pozisyonunuz var.")
+            async with self._action_lock:
+                open_now = self.journal.get_open_signals()
+                if any(r["symbol"] == plan.symbol for r in open_now):
+                    if cq.message:
+                        await self._reply(cq.message, f"ℹ️ {plan.symbol} için zaten açık bir pozisyonunuz var.")
+                    return
+                sig_id = self.journal.add_signal(plan, decision="APPROVED")
+                warn = ""
+                same_dir_count = sum(1 for r in open_now if r["direction"] == plan.direction)
+                if same_dir_count >= self.settings.max_same_direction_positions:
+                    warn += (
+                        f"\n⚠️ <i>Korelasyon uyarısı: Aynı yönde ({plan.direction}) {same_dir_count + 1} açık pozisyon oldu "
+                        f"(önerilen maks: {self.settings.max_same_direction_positions}).</i>"
+                    )
+                if len(open_now) >= self.settings.max_open_positions:
+                    warn += f"\n⚠️ <i>Not: Açık pozisyon sayısı {len(open_now) + 1} oldu (önerilen maks: {self.settings.max_open_positions}).</i>"
+                pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+                if pf["today_r"] <= -self.settings.daily_loss_limit_r:
+                    warn += f"\n⚠️ <i>Günlük zarar limiti aşıldı: Bugün {pf['today_r']:+.2f}R.</i>"
+                card = format_signal_card_tr(plan, self.client.format_price, self.client.format_amount)
+                try:
+                    await cq.edit_message_text(
+                        f"{card}\n\n✅ <b>ONAYLANDI (#{sig_id})</b> — Portföye eklendi, TP/SL otomatik takip ediliyor.{warn}",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=self._approved_keyboard(arg, sig_id, plan.symbol),
+                    )
+                except Exception as exc:
+                    if "not modified" not in str(exc).lower():
+                        _log(f"Onay mesajı güncellenemedi: {exc}")
                 return
-            sig_id = self.journal.add_signal(plan, decision="APPROVED")
-            warn = ""
-            same_dir_count = sum(1 for r in open_now if r["direction"] == plan.direction)
-            if same_dir_count >= self.settings.max_same_direction_positions:
-                warn += (
-                    f"\n⚠️ <i>Korelasyon uyarısı: Aynı yönde ({plan.direction}) {same_dir_count + 1} açık pozisyon oldu "
-                    f"(önerilen maks: {self.settings.max_same_direction_positions}).</i>"
-                )
-            if len(open_now) >= self.settings.max_open_positions:
-                warn += f"\n⚠️ <i>Not: Açık pozisyon sayısı {len(open_now) + 1} oldu (önerilen maks: {self.settings.max_open_positions}).</i>"
-            card = format_signal_card_tr(plan, self.client.format_price)
-            await cq.edit_message_text(
-                f"{card}\n\n✅ <b>ONAYLANDI (#{sig_id})</b> — Portföye eklendi, TP/SL otomatik takip ediliyor.{warn}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=self._approved_keyboard(arg, sig_id, plan.symbol),
-            )
-            return
 
         if action == "reject":
-            self.journal.add_signal(plan, decision="REJECTED")
-            card = format_signal_card_tr(plan, self.client.format_price)
-            await cq.edit_message_text(
-                f"{card}\n\n❌ <b>REDDEDİLDİ</b> — {self.settings.auto_scan_cooldown_min} dk boyunca tekrar bildirilmeyecek.",
-                parse_mode=ParseMode.HTML,
-                reply_markup=None,
-            )
-            return
+            async with self._action_lock:
+                self.journal.add_signal(plan, decision="REJECTED")
+                if plan.signal_tf == "1h" and plan.signal_bar_ts:
+                    self._notified_1h_bars[(plan.symbol, plan.setup_type)] = plan.signal_bar_ts
+                    self._save_notified_1h_bars()
+                    cool_txt = "60 dk / bu 1s mum"
+                else:
+                    cool_txt = f"{self.settings.auto_scan_cooldown_min} dk"
+                card = format_signal_card_tr(plan, self.client.format_price, self.client.format_amount)
+                try:
+                    await cq.edit_message_text(
+                        f"{card}\n\n❌ <b>REDDEDİLDİ</b> — {cool_txt} boyunca tekrar bildirilmeyecek.",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=None,
+                    )
+                except Exception as exc:
+                    if "not modified" not in str(exc).lower():
+                        _log(f"Red mesajı güncellenemedi: {exc}")
+                return
 
         if action == "chart":
-            tf = plan.signal_tf
-            tf_tr = _fmt_tf_tr(tf)
-            df_chart = await self.client.fetch_ohlcv_df(plan.symbol, tf, limit=120)
-            buf = render_signal_chart(df_chart, plan)
-            if cq.message:
-                sent_photo = await cq.message.reply_photo(
-                    photo=buf,
-                    caption=f"📊 {plan.symbol} {tf_tr} Grafik ({plan.direction} | Skor: {plan.score}/100)",
-                )
-                self._remember_msg(sent_photo.chat_id, sent_photo.message_id)
+            try:
+                tf = plan.signal_tf
+                tf_tr = _fmt_tf_tr(tf)
+                df_chart = await self.client.fetch_ohlcv_df(plan.symbol, tf, limit=120)
+                buf = render_signal_chart(df_chart, plan)
+                if cq.message:
+                    sent_photo = await cq.message.reply_photo(
+                        photo=buf,
+                        caption=f"📊 {plan.symbol} {tf_tr} Grafik ({plan.direction} | Skor: {plan.score}/100)",
+                    )
+                    self._remember_msg(sent_photo.chat_id, sent_photo.message_id)
+            except Exception as exc:
+                _log(f"Grafik hatası ({plan.symbol}): {exc}")
+                if cq.message:
+                    await self._reply(cq.message, "⚠️ Grafik üretilirken geçici hata oluştu, tekrar deneyin.")
 
     async def _tracker_loop(self, app: Application) -> None:
         while True:
@@ -891,7 +1021,10 @@ class ScalpTelegramBot:
                         output.scanned_count,
                     )
 
+                now_utc_str = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
                 if not output.plans:
+                    self._last_scan_at = time.time()
+                    self._last_scan_summary = f"{now_utc_str} — {output.scanned_count} parite, 0 sinyal ({scan_dt:.1f}s)"
                     _log(
                         f"Oto-tarama: {output.scanned_count} parite | 0 sinyal | "
                         f"{scan_dt:.1f}s | liq_ws={self.liq_tracker.connected}"
@@ -900,6 +1033,7 @@ class ScalpTelegramBot:
 
                 cooldown_sec = self.settings.auto_scan_cooldown_min * 60
                 now_mono = time.monotonic()
+                open_symbols = {r["symbol"] for r in self.journal.get_open_signals()}
                 pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
                 loss_warn = ""
                 if pf["today_r"] <= -self.settings.daily_loss_limit_r:
@@ -912,6 +1046,8 @@ class ScalpTelegramBot:
                 for plan in output.plans:
                     if sent >= self.settings.auto_scan_max_alerts_per_cycle:
                         break
+                    if plan.symbol in open_symbols:
+                        continue
                     if plan.signal_tf == "1h" and plan.signal_bar_ts:
                         bar_key = (plan.symbol, plan.setup_type)
                         if self._notified_1h_bars.get(bar_key) == plan.signal_bar_ts:
@@ -928,6 +1064,7 @@ class ScalpTelegramBot:
                     self._last_notified[plan.symbol] = now_mono
                     if plan.signal_tf == "1h" and plan.signal_bar_ts:
                         self._notified_1h_bars[(plan.symbol, plan.setup_type)] = plan.signal_bar_ts
+                        self._save_notified_1h_bars()
                     key = self._cache_plan(plan)
                     card = format_signal_card_tr(plan, self.client.format_price)
                     text = f"🔔 <b>OTOMATİK SCALP SİNYALİ</b>{loss_warn}\n\n{card}"
@@ -944,6 +1081,10 @@ class ScalpTelegramBot:
                         except Exception as exc:
                             _log(f"Sinyal mesaj hatası ({chat_id}): {exc}")
                     sent += 1
+                self._last_scan_at = time.time()
+                self._last_scan_summary = (
+                    f"{now_utc_str} — {output.scanned_count} parite, {len(output.plans)} aday, {sent} gönderildi ({scan_dt:.1f}s)"
+                )
                 _log(
                     f"Oto-tarama: {output.scanned_count} parite | {len(output.plans)} aday | "
                     f"{sent} gönderildi | {scan_dt:.1f}s | liq_ws={self.liq_tracker.connected}"
@@ -997,6 +1138,7 @@ class ScalpTelegramBot:
         app.add_handler(CommandHandler("watch", self.cmd_watch))
         app.add_handler(CommandHandler(["portfoy", "portfolio"], self.cmd_portfolio))
         app.add_handler(CommandHandler("stats", self.cmd_stats))
+        app.add_handler(CommandHandler(["durum", "status"], self.cmd_status))
         app.add_handler(CommandHandler(["clear", "temizle"], self.cmd_clear))
         app.add_handler(CommandHandler("open", self.cmd_open))
         app.add_handler(CommandHandler("close", self.cmd_close))

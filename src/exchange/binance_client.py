@@ -140,10 +140,18 @@ class BinanceFuturesClient:
         """Stage 1 bulk discovery using 3 REST calls."""
         await self.connect()
 
-        tickers_task = self.exchange.fetch_tickers()
-        premium_task = self.exchange.fapiPublicGetPremiumIndex()
-        book_task = self.exchange.fapiPublicGetTickerBookTicker()
-        tickers, premium_list, book_list = await asyncio.gather(tickers_task, premium_task, book_task)
+        async def _bulk() -> tuple[Any, Any, Any]:
+            return await asyncio.gather(
+                self.exchange.fetch_tickers(),
+                self.exchange.fapiPublicGetPremiumIndex(),
+                self.exchange.fapiPublicGetTickerBookTicker(),
+            )
+
+        try:
+            tickers, premium_list, book_list = await _bulk()
+        except (ccxt.NetworkError, ccxt.RequestTimeout):
+            await asyncio.sleep(1.0)
+            tickers, premium_list, book_list = await _bulk()
 
         premium_by_id: dict[str, dict[str, Any]] = {}
         if isinstance(premium_list, list):
@@ -273,10 +281,18 @@ class BinanceFuturesClient:
                 return cached_df.copy()
 
         async with self._semaphore:
-            rows = await self.exchange.fetch_ohlcv(symbol, timeframe=timeframe, since=since, limit=limit)
+            try:
+                rows = await self.exchange.fetch_ohlcv(symbol, timeframe=timeframe, since=since, limit=limit)
+            except (ccxt.NetworkError, ccxt.RequestTimeout):
+                await asyncio.sleep(1.0)
+                rows = await self.exchange.fetch_ohlcv(symbol, timeframe=timeframe, since=since, limit=limit)
         df = self._rows_to_df(rows)
         if use_cache and since is None and not df.empty:
             self._ohlcv_cache[cache_key] = (now, df)
+            if len(self._ohlcv_cache) > 250:
+                expired = [k for k, (ts, _) in self._ohlcv_cache.items() if now - ts >= self._cache_ttl_sec]
+                for k in expired:
+                    self._ohlcv_cache.pop(k, None)
         return df.copy()
 
     async def fetch_ohlcv_paginated(self, symbol: str, timeframe: str, total_bars: int) -> pd.DataFrame:
@@ -401,6 +417,18 @@ class BinanceFuturesClient:
             taker_buy_sell_ratio_1h=taker_ratio_1h,
             orderbook_imbalance=ob_imb,
         )
+
+    def format_amount(self, symbol: str, amount: float) -> str:
+        try:
+            if self._markets_loaded and symbol in self.exchange.markets and amount > 0:
+                return str(self.exchange.amount_to_precision(symbol, amount))
+        except Exception:
+            pass
+        if amount >= 100:
+            return f"{amount:.1f}"
+        if amount >= 1:
+            return f"{amount:.3f}"
+        return f"{amount:.5f}"
 
     def format_price(self, symbol: str, price: float) -> str:
         try:

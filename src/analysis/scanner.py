@@ -137,12 +137,17 @@ def _needs_5m_ac(
     r1h = e1h.iloc[-1]
     r15 = e15.iloc[-1]
     c1h, e50_1h, e200_1h = float(r1h["close"]), float(r1h["ema50"]), float(r1h["ema200"])
-    c15, e50_15 = float(r15["close"]), float(r15["ema50"])
+    c15, e20_15, e50_15, e200_15 = float(r15["close"]), float(r15["ema20"]), float(r15["ema50"]), float(r15["ema200"])
+    adx15 = float(r15["adx14"]) if pd.notna(r15["adx14"]) else 0.0
+    only_setup_a = not settings.enable_setup_c_breakout
+    if only_setup_a and adx15 < 22.0:
+        return False
     is_btc = pair.symbol == "BTC/USDT:USDT"
 
     for direction in ("LONG", "SHORT"):
         if direction == "LONG":
-            if not (c1h > e50_1h > e200_1h and c15 >= e50_15):
+            m15_ok = (c15 > e20_15 > e50_15 > e200_15) if only_setup_a else (c15 >= e50_15)
+            if not (c1h > e50_1h > e200_1h and m15_ok):
                 continue
             if settings.require_btc_1h_trend and btc_regime.macro_1h_bias != "BULLISH":
                 continue
@@ -158,7 +163,8 @@ def _needs_5m_ac(
                     continue
             return True
         else:
-            if not (c1h < e50_1h < e200_1h and c15 <= e50_15):
+            m15_ok = (c15 < e20_15 < e50_15 < e200_15) if only_setup_a else (c15 <= e50_15)
+            if not (c1h < e50_1h < e200_1h and m15_ok):
                 continue
             if settings.require_btc_1h_trend and btc_regime.macro_1h_bias != "BEARISH":
                 continue

@@ -205,7 +205,10 @@ class SignalJournal:
                     sim_status = "SL"
                     sim_r = -1.0
                 elif sim_status == "TP1_TRAIL":
-                    sim_r = round(w1 * rr1 + (1.0 - w1) * (-0.35), 4)
+                    denom = sl_pct + cost_pct
+                    trail_move = (sl_after_tp1 - entry) / entry if direction == "LONG" else (entry - sl_after_tp1) / entry
+                    trail_r = (trail_move - cost_pct) / denom if denom > 0 else -0.35
+                    sim_r = round(w1 * rr1 + (1.0 - w1) * trail_r, 4)
                 elif sim_status == "TP2_BE":
                     sim_r = round(w1 * rr1 + w2 * rr2, 4)
                 sim_closed = True
@@ -296,12 +299,14 @@ class SignalJournal:
         move_pct = (close_price - entry) / entry if row["direction"] == "LONG" else (entry - close_price) / entry
         leg_r = (move_pct - cost_pct) / denom if denom > 0 else 0.0
 
+        raw_w = meta.get("tp_weights", [0.4, 0.4, 0.2])
+        w1, _, w3 = float(raw_w[0]), float(raw_w[1]), float(raw_w[2])
         status = row["status"]
         prior_r = float(row["realized_r"])
         if status == "TP1_TRAIL":
-            rem_weight = 0.6
+            rem_weight = max(0.0, 1.0 - w1)
         elif status == "TP2_BE":
-            rem_weight = 0.2
+            rem_weight = max(0.0, w3)
         else:
             rem_weight = 1.0
             prior_r = 0.0

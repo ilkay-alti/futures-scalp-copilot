@@ -24,10 +24,16 @@ def render_signal_chart(df: pd.DataFrame, plan: TradePlan) -> BytesIO:
     if isinstance(plot_df.index, pd.DatetimeIndex) and plot_df.index.tz is not None:
         plot_df.index = plot_df.index.tz_convert("UTC").tz_localize(None)
 
-    addplots = [
-        mpf.make_addplot(plot_df["ema20"], color="#38bdf8", width=1.2),
-        mpf.make_addplot(plot_df["vwap"], color="#f59e0b", width=1.2, linestyle="--"),
-    ]
+    if plan.signal_tf == "1h" and "ema50" in plot_df.columns:
+        addplots = [
+            mpf.make_addplot(plot_df["ema20"], color="#38bdf8", width=1.2),
+            mpf.make_addplot(plot_df["ema50"], color="#f59e0b", width=1.2, linestyle="--"),
+        ]
+    else:
+        addplots = [
+            mpf.make_addplot(plot_df["ema20"], color="#38bdf8", width=1.2),
+            mpf.make_addplot(plot_df["vwap"], color="#f59e0b", width=1.2, linestyle="--"),
+        ]
 
     line_prices = [plan.stop_loss, plan.entry_price, plan.tp1, plan.tp2, plan.tp3]
     line_colors = ["#ef4444", "#e5e7eb", "#22c55e", "#10b981", "#059669"]

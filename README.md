@@ -131,7 +131,7 @@ journalctl --user -u futures-scalp-copilot -f
 pytest -q
 ```
 
-**Telegram Komutları:** `/scan` (ve `/scan BTC`), `/heatmap` (`/isi`), `/portfoy`, `/open`, `/close ID`, `/watch on|off`, `/risk 100 1.0`, `/stats`, `/clear` (`/temizle`), `/help`.
+**Telegram Komutları:** `/scan` (ve `/scan BTC`), `/heatmap` (`/isi`), `/portfoy`, `/open`, `/close ID`, `/watch on|off`, `/risk 100 1.0`, `/stats`, `/durum` (`/status`), `/clear` (`/temizle`), `/help`.
 
 ---
 

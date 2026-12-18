@@ -239,7 +239,9 @@ def run_backtest_on_dfs(
                     status = "SL"
                     realized_r = -1.0
                 elif status == "TP1_TRAIL":
-                    realized_r = round(w1 * plan.net_rr_tp1 + (1.0 - w1) * (-0.35), 4)
+                    denom = plan.sl_pct + plan.round_trip_cost_pct
+                    trail_r = -(0.35 * plan.sl_pct + plan.round_trip_cost_pct) / denom if denom > 0 else -0.35
+                    realized_r = round(w1 * plan.net_rr_tp1 + (1.0 - w1) * trail_r, 4)
                 elif status == "TP2_BE":
                     realized_r = round(w1 * plan.net_rr_tp1 + w2 * plan.net_rr_tp2, 4)
                 exit_idx = j

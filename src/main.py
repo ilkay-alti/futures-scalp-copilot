@@ -66,8 +66,12 @@ async def _run_backtest(
         updates["max_open_positions"] = max_open
     if maker:
         updates["taker_fee_pct"] = 0.0002
-        updates["slippage_pct"] = 0.0001
-        updates["min_sl_pct"] = 0.0040
+        updates["slippage_pct"] = 0.00005
+        updates["min_sl_pct"] = 0.0045
+    if setup_filter.upper() == "B":
+        updates["enable_setup_b_reversal"] = True
+    elif setup_filter.upper() == "C":
+        updates["enable_setup_c_breakout"] = True
     if no_session:
         updates["enable_session_filter"] = False
     if updates:
@@ -96,8 +100,8 @@ def main() -> int:
         "--setup",
         type=str,
         default="all",
-        choices=["all", "A", "B", "C"],
-        help="Backtest kurulum filtresi: all, A (Trend Geri Çekilmesi), B (Aşırı Uzama), C (Kırılım)",
+        choices=["all", "A", "B", "C", "D", "E", "F"],
+        help="Backtest kurulum filtresi: all, A, B, C, D, E, F",
     )
     parser.add_argument("--equity", type=float, default=None, help="Backtest başlangıç kasası (USDT)")
     parser.add_argument("--risk", type=float, default=None, help="Backtest işlem başı risk yüzdesi")
