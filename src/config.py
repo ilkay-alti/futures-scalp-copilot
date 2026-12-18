@@ -55,6 +55,12 @@ class Settings(BaseSettings):
     session_start_utc: int = 7
     session_end_utc: int = 16
 
+    binance_demo_api_key: str = ""
+    binance_demo_api_secret: str = ""
+    demo_execution_mode: str = "manual"
+    demo_max_price_deviation_pct: float = 0.005
+    demo_max_notional_usdt: float = 2000.0
+
     @property
     def allowed_user_ids(self) -> set[int]:
         if not self.telegram_allowed_user_ids.strip():

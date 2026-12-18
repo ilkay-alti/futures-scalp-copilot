@@ -77,6 +77,28 @@ class SignalJournal:
                 (key, value),
             )
 
+    @staticmethod
+    def get_signal_meta(row: dict[str, Any] | None) -> dict[str, Any]:
+        if not row:
+            return {}
+        try:
+            data = json.loads(row.get("meta_json") or "{}")
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def update_signal_meta(self, signal_id: int, updates: dict[str, Any]) -> None:
+        row = self.get_signal_by_id(signal_id)
+        if not row:
+            return
+        meta = self.get_signal_meta(row)
+        meta.update(updates)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE signals SET meta_json = ? WHERE id = ?",
+                (json.dumps(meta), signal_id),
+            )
+
     def add_signal(
         self,
         plan: TradePlan,

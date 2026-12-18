@@ -108,6 +108,9 @@ Başlıca `.env` değişkenleri:
 | `ENABLE_SETUP_D_CROWDED_SQUEEZE` / `ENABLE_SETUP_E_LONG_LIQ_FLUSH` / `ENABLE_SETUP_F_OI_BREAKOUT` | `true` | `1s` coin-OI kurulum bayrakları |
 | `ENABLE_LIQ_TRAP_PENALTY` / `LIQ_TRAP_PENALTY_PTS` | `false` / `15` | SL yakını likidasyon tuzağı puan cezası |
 | `ENABLE_LIQ_STREAM` | `true` | Canlı `!forceOrder@arr` WebSocket dinleyicisi |
+| `BINANCE_DEMO_API_KEY` / `BINANCE_DEMO_API_SECRET` | `""` | `demo.binance.com` (`Enable Futures`) anahtarları (yalnızca `demo-fapi.binance.com` kilitli) |
+| `DEMO_EXECUTION_MODE` | `manual` | Demo modu: `off` / `manual` (`✅ Demo'da Aç`) / `auto` (`/demo` ile değişir) |
+| `DEMO_MAX_PRICE_DEVIATION_PCT` / `DEMO_MAX_NOTIONAL_USDT` | `0.005` / `2000.0` | Mainnet-demo maks fiyat sapması ve emir başı tutar tavanı |
 
 ---
 
@@ -131,7 +134,7 @@ journalctl --user -u futures-scalp-copilot -f
 pytest -q
 ```
 
-**Telegram Komutları:** `/scan` (ve `/scan BTC`), `/heatmap` (`/isi`), `/portfoy`, `/open`, `/close ID`, `/watch on|off`, `/risk 100 1.0`, `/stats`, `/durum` (`/status`), `/clear` (`/temizle`), `/help`.
+**Telegram Komutları:** `/scan` (ve `/scan BTC`), `/heatmap` (`/isi`), `/portfoy`, `/open`, `/close ID`, `/watch on|off`, `/risk 100 1.0`, `/stats`, `/durum` (`/status`), `/demo` (`auto|manual|off`), `/kill` (acil kapat), `/clear` (`/temizle`), `/help`.
 
 ---
 

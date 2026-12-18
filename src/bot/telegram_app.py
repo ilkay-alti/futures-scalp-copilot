@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace as dc_replace
 from datetime import datetime, timezone
 import html
 import json
@@ -33,6 +34,7 @@ from src.analysis.scorer import SETUP_NAMES_TR
 from src.bot.chart import render_signal_chart
 from src.config import Settings
 from src.exchange.binance_client import BinanceFuturesClient
+from src.exchange.demo_executor import BinanceDemoExecutor, DemoOrderReceipt
 from src.risk.planner import TradePlan
 from src.storage.journal import SignalJournal
 
@@ -46,6 +48,8 @@ BOT_COMMANDS = [
     BotCommand("close", "Açık pozisyonu kapat | Örn: /close 1"),
     BotCommand("stats", "Kurulum bazlı kazanma oranı ve R istatistiği"),
     BotCommand("durum", "Bot sağlığı, aktif kurulumlar ve son tarama"),
+    BotCommand("demo", "Demo bakiye/pozisyon | /demo auto|manual|off"),
+    BotCommand("kill", "ACİL: Tüm demo emir/pozisyonları kapat"),
     BotCommand("clear", "Sohbetteki bot mesajlarını temizle"),
     BotCommand("help", "Tüm komutların açıklama ve kullanım rehberi"),
 ]
@@ -203,6 +207,15 @@ class ScalpTelegramBot:
         self.settings = settings
         self.client = BinanceFuturesClient(cache_ttl_sec=settings.ohlcv_cache_ttl_sec)
         self.journal = SignalJournal(db_path=settings.db_path)
+        self.demo = BinanceDemoExecutor(
+            api_key=settings.binance_demo_api_key,
+            api_secret=settings.binance_demo_api_secret,
+            allowed_user_ids=settings.allowed_user_ids,
+            max_price_deviation_pct=settings.demo_max_price_deviation_pct,
+            max_notional_usdt=settings.demo_max_notional_usdt,
+        )
+        raw_dm = (settings.demo_execution_mode or "manual").strip().lower()
+        self.demo_mode: str = raw_dm if raw_dm in ("off", "manual", "auto") else "manual"
         self.scan_lock = asyncio.Lock()
         self._action_lock = asyncio.Lock()
         self.auto_scan_enabled: bool = settings.auto_scan_enabled
@@ -225,6 +238,7 @@ class ScalpTelegramBot:
             eq_raw = self.journal.get_setting("account_equity_usdt")
             rk_raw = self.journal.get_setting("risk_per_trade_pct")
             auto_raw = self.journal.get_setting("auto_scan_enabled")
+            dm_raw = self.journal.get_setting("demo_mode")
             bars_raw = self.journal.get_setting("notified_1h_bars")
             if eq_raw is not None:
                 eq = float(eq_raw)
@@ -236,6 +250,8 @@ class ScalpTelegramBot:
                     self.settings.risk_per_trade_pct = rk
             if auto_raw in ("true", "false"):
                 self.auto_scan_enabled = auto_raw == "true"
+            if dm_raw in ("off", "manual", "auto"):
+                self.demo_mode = dm_raw
             if bars_raw:
                 loaded = json.loads(bars_raw)
                 if isinstance(loaded, dict):
@@ -269,6 +285,72 @@ class ScalpTelegramBot:
         if self.settings.enable_setup_f_oi_breakout:
             active.append("F")
         return ", ".join(active)
+
+    def _demo_ready(self, require_auto: bool = False) -> bool:
+        if not (self.demo.is_configured and self.demo.has_allowed_users):
+            return False
+        if require_auto:
+            return self.demo_mode == "auto"
+        return self.demo_mode in ("manual", "auto")
+
+    def _demo_status_label(self) -> str:
+        if not self.demo.is_configured:
+            return "⚙️ Anahtar Yok"
+        if not self.demo.has_allowed_users:
+            return "🔒 Kilitli (ALLOWED_USER_IDS boş)"
+        conn = "bağlı" if self.demo.is_connected else "hazır"
+        if self.demo_mode == "auto":
+            return f"🟢 OTO ({conn})"
+        if self.demo_mode == "manual":
+            return f"🟡 MANUEL ({conn})"
+        return "⚪ KAPALI"
+
+    async def _execute_demo_entry(self, plan: TradePlan) -> tuple[int | None, DemoOrderReceipt | None, str]:
+        """Enforces portfolio caps + circuit breaker, then executes plan on Binance Demo."""
+        open_now = self.journal.get_open_signals()
+        if any(r["symbol"] == plan.symbol for r in open_now):
+            return None, None, f"{plan.symbol} için zaten açık bir pozisyon var."
+        if len(open_now) >= self.settings.max_open_positions:
+            return None, None, f"Maks açık pozisyon kotası dolu ({len(open_now)}/{self.settings.max_open_positions})."
+        same_dir = sum(1 for r in open_now if r["direction"] == plan.direction)
+        if same_dir >= self.settings.max_same_direction_positions:
+            return None, None, f"Aynı yön ({plan.direction}) kotası dolu ({same_dir}/{self.settings.max_same_direction_positions})."
+        pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+        if pf["today_r"] <= -self.settings.daily_loss_limit_r:
+            return None, None, f"Günlük zarar devre kesicisi aktif (Bugün {pf['today_r']:+.2f}R <= -{self.settings.daily_loss_limit_r:.1f}R)."
+
+        tag = f"{_short_sym(plan.symbol)}"
+        res = await self.demo.open_plan(plan, client_tag=tag)
+        if not res.ok or res.receipt is None:
+            return None, None, res.error_tr or "Demo emri açılamadı."
+
+        rc = res.receipt
+        adj_plan = dc_replace(plan, entry_price=rc.avg_price, stop_loss=rc.sl_price, quantity_coin=rc.filled_qty)
+        sig_id = self.journal.add_signal(adj_plan, decision="APPROVED")
+        self.journal.update_signal_meta(
+            sig_id,
+            {
+                "demo": True,
+                "demo_entry_id": rc.entry_order_id,
+                "demo_sl_id": rc.sl_order_id,
+                "demo_tp_ids": rc.tp_order_ids,
+                "demo_filled_qty": rc.filled_qty,
+                "demo_avg_price": rc.avg_price,
+            },
+        )
+        return sig_id, rc, ""
+
+    def _format_demo_receipt_tr(self, sig_id: int, rc: DemoOrderReceipt, auto: bool = False) -> str:
+        p = lambda v: self.client.format_price(rc.symbol, v)
+        hdr = "🤖 <b>OTOMATİK DEMO İŞLEM AÇILDI</b>" if auto else "✅ <b>DEMO İŞLEM AÇILDI</b>"
+        warn_txt = ("\n⚠️ " + " | ".join(html.escape(w) for w in rc.warnings_tr)) if rc.warnings_tr else ""
+        return (
+            f"{hdr} (#{sig_id})\n"
+            f"• Dolum: <code>{rc.filled_qty}</code> @ <code>{p(rc.avg_price)}</code> "
+            f"(~${rc.notional_usdt:.1f} | {rc.leverage}x İzole)\n"
+            f"• Sunucu SL (Mark): <code>{p(rc.sl_price)}</code> | TP emir sayısı: {len(rc.tp_order_ids)}"
+            f"{warn_txt}"
+        )
 
     def _get_fresh_heatmap(self, max_age_sec: float = 300.0) -> RsiHeatmap | None:
         if self._heatmap_cache is None:
@@ -320,15 +402,21 @@ class ScalpTelegramBot:
         return key
 
     def _plan_keyboard(self, plan_key: str, symbol: str) -> InlineKeyboardMarkup:
+        if self._demo_ready():
+            action_row = [
+                InlineKeyboardButton("✅ Demo'da Aç", callback_data=f"approve:{plan_key}"),
+                InlineKeyboardButton("📝 Takip", callback_data=f"track:{plan_key}"),
+                InlineKeyboardButton("❌ Reddet", callback_data=f"reject:{plan_key}"),
+            ]
+        else:
+            action_row = [
+                InlineKeyboardButton("✅ Onayla", callback_data=f"approve:{plan_key}"),
+                InlineKeyboardButton("❌ Reddet", callback_data=f"reject:{plan_key}"),
+            ]
         return InlineKeyboardMarkup(
             [
-                [
-                    InlineKeyboardButton("⚡ Binance'te Aç", url=_binance_futures_url(symbol)),
-                ],
-                [
-                    InlineKeyboardButton("✅ Onayla", callback_data=f"approve:{plan_key}"),
-                    InlineKeyboardButton("❌ Reddet", callback_data=f"reject:{plan_key}"),
-                ],
+                [InlineKeyboardButton("⚡ Binance'te Aç", url=_binance_futures_url(symbol))],
+                action_row,
                 [
                     InlineKeyboardButton("📊 Grafik", callback_data=f"chart:{plan_key}"),
                     InlineKeyboardButton("🔄 Yenile", callback_data=f"refresh:{symbol}"),
@@ -336,15 +424,14 @@ class ScalpTelegramBot:
             ]
         )
 
-    def _approved_keyboard(self, plan_key: str, sig_id: int, symbol: str) -> InlineKeyboardMarkup:
+    def _approved_keyboard(self, plan_key: str, sig_id: int, symbol: str, is_demo: bool = False) -> InlineKeyboardMarkup:
+        close_lbl = "🛑 Demo Pozisyonu Kapat" if is_demo else "🛑 Pozisyonu Kapat"
         return InlineKeyboardMarkup(
             [
-                [
-                    InlineKeyboardButton("⚡ Binance'te Aç", url=_binance_futures_url(symbol)),
-                ],
+                [InlineKeyboardButton("⚡ Binance'te Aç", url=_binance_futures_url(symbol))],
                 [
                     InlineKeyboardButton("📊 Grafik", callback_data=f"chart:{plan_key}"),
-                    InlineKeyboardButton("🛑 Pozisyonu Kapat", callback_data=f"close:{sig_id}"),
+                    InlineKeyboardButton(close_lbl, callback_data=f"close:{sig_id}"),
                 ],
             ]
         )
@@ -384,6 +471,8 @@ class ScalpTelegramBot:
             "  <i>Örnek:</i> <code>/close 1</code> (#1 numaralı işlemi kapatır)\n"
             "• <code>/stats</code> — Kurulum bazlı (A–F) kazanma oranı ve R istatistiği\n"
             "• <code>/durum</code> — Bot sağlığı, aktif kurulumlar, WS ve son tarama bilgisi\n"
+            "• <code>/demo</code> — Demo hesap bakiyesi/pozisyonlar (<code>/demo auto|manual|off</code>)\n"
+            "• <code>/kill</code> — ACİL: Tüm demo emirleri iptal edip pozisyonları kapatır\n"
             "• <code>/clear</code> — Sohbetteki son bot mesajlarını temizler (<code>/temizle</code>)\n"
             "• <code>/help</code> — Bu rehberi ve alt hızlı butonları açar\n\n"
             f"⚙️ <b>Aktif Ayarlar:</b> Kasa <b>${self.settings.account_equity_usdt:,.0f}</b> | "
@@ -561,8 +650,141 @@ class ScalpTelegramBot:
             f"• Kasa / Risk: <b>${self.settings.account_equity_usdt:,.1f}</b> / <b>%{self.settings.risk_per_trade_pct:.2f}</b>\n"
             f"• Açık pozisyon: <b>{open_cnt}</b> / {self.settings.max_open_positions}\n"
             f"• Canlı Liq WS: {ws_tr} | Heatmap önbellek: {hm_tr}\n"
+            f"• Demo Yürütme: <b>{html.escape(self._demo_status_label())}</b>\n"
             f"• Son oto-tarama: {html.escape(self._last_scan_summary)}",
             parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_demo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update) or not update.effective_message:
+            return
+        args = [a.lower() for a in (context.args or [])]
+        if not self.demo.is_configured:
+            await self._reply(
+                update.effective_message,
+                "⚙️ <b>Binance Demo API anahtarı ayarlı değil.</b>\n\n"
+                "1) <code>https://demo.binance.com</code> üzerinden yalnızca <b>Enable Futures</b> yetkili anahtar oluşturun.\n"
+                "2) <code>.env</code> dosyasına doğrudan ekleyin (sohbete yazmayın):\n"
+                "<code>BINANCE_DEMO_API_KEY=...</code>\n"
+                "<code>BINANCE_DEMO_API_SECRET=...</code>\n"
+                "3) Servisi yeniden başlatın: <code>systemctl --user restart futures-scalp-copilot</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if not self.demo.has_allowed_users:
+            await self._reply(
+                update.effective_message,
+                "🔒 Güvenlik kilidi: <code>TELEGRAM_ALLOWED_USER_IDS</code> boşken demo yürütme engellidir.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if args:
+            req = args[0]
+            if req in ("auto", "oto"):
+                self.demo_mode = "auto"
+                self.journal.set_setting("demo_mode", "auto")
+            elif req in ("manual", "manuel", "on"):
+                self.demo_mode = "manual"
+                self.journal.set_setting("demo_mode", "manual")
+            elif req in ("off", "kapat"):
+                self.demo_mode = "off"
+                self.journal.set_setting("demo_mode", "off")
+            else:
+                await self._reply(update.effective_message, "Kullanım: <code>/demo auto|manual|off</code>", parse_mode=ParseMode.HTML)
+                return
+
+        if not self.demo.is_connected:
+            ok, msg = await self.demo.connect()
+            if not ok:
+                await self._reply(update.effective_message, f"❌ Demo bağlantı hatası: <code>{html.escape(msg)}</code>", parse_mode=ParseMode.HTML)
+                return
+
+        try:
+            snap = await self.demo.fetch_account_snapshot()
+        except Exception as exc:
+            await self._reply(update.effective_message, f"❌ Demo veri hatası: <code>{html.escape(self.demo._safe_err(exc))}</code>", parse_mode=ParseMode.HTML)
+            return
+
+        pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+        cb_tr = "🔴 TETİKLENDİ" if pf["today_r"] <= -self.settings.daily_loss_limit_r else "🟢 Normal"
+        lines = [
+            f"🧪 <b>Binance Demo Hesabı</b> ({html.escape(self._demo_status_label())})",
+            f"• Uç nokta: <code>demo-fapi.binance.com</code> (mainnet kilitli)",
+            f"• Toplam USDT: <b>${snap.usdt_total:,.2f}</b> | Serbest: <b>${snap.usdt_free:,.2f}</b>",
+            f"• Boyutlandırma kasası: <b>${self.settings.account_equity_usdt:,.1f}</b> (Risk: <b>%{self.settings.risk_per_trade_pct:.2f}</b>)",
+            f"• Açık emir: {snap.open_orders_count} normal | {snap.open_trigger_orders_count} SL/TP",
+            f"• Devre kesici (Bugün {pf['today_r']:+.2f}R / -{self.settings.daily_loss_limit_r:.1f}R): {cb_tr}",
+        ]
+        if snap.positions:
+            lines.append("\n<b>Açık Demo Pozisyonlar:</b>")
+            for pos in snap.positions:
+                p = lambda v: self.client.format_price(pos.symbol, v)
+                lines.append(
+                    f"• <b>{html.escape(pos.symbol)}</b> {pos.direction} {pos.leverage}x ({pos.margin_mode}) | "
+                    f"Miktar: <code>{pos.contracts}</code> | Giriş: <code>{p(pos.entry_price)}</code> | "
+                    f"PnL: <b>{pos.unrealized_pnl:+.2f}$</b>"
+                )
+        else:
+            lines.append("\nAçık demo pozisyon yok.")
+        lines.append("\n<i>Mod değiştir: <code>/demo auto</code> | <code>/demo manual</code> | <code>/demo off</code></i>")
+        await self._reply(update.effective_message, "\n".join(lines), parse_mode=ParseMode.HTML)
+
+    async def _run_kill_switch(self) -> str:
+        async with self._action_lock:
+            self.demo_mode = "off"
+            self.journal.set_setting("demo_mode", "off")
+            res = await self.demo.kill_all()
+            # Mark open demo-backed journal records closed
+            closed_j = 0
+            for row in self.journal.get_open_signals():
+                if self.journal.get_signal_meta(row).get("demo"):
+                    px = float(row["entry"])
+                    try:
+                        snap = await self.client.fetch_pair_snapshot(row["symbol"])
+                        if snap and snap.last_price > 0:
+                            px = snap.last_price
+                    except Exception:
+                        pass
+                    if self.journal.manual_close_signal(int(row["id"]), px):
+                        closed_j += 1
+            errs = ("\n⚠️ Hatalar: " + "; ".join(html.escape(e) for e in res["errors"])) if res["errors"] else ""
+            closed_list = ", ".join(res["closed_positions"]) or "Yok"
+            _log(f"KILL SWITCH: iptal_sembol={res['cancelled_symbols']} | kapanan={closed_list}")
+            return (
+                "🚨 <b>ACİL KAPATMA (KILL SWITCH) TAMAMLANDI</b>\n"
+                "• Demo modu: <b>KAPALI</b>\n"
+                f"• Emir iptal edilen parite: <b>{res['cancelled_symbols']}</b>\n"
+                f"• Kapatılan demo pozisyonlar: <b>{html.escape(closed_list)}</b> (Günlük: {closed_j})"
+                f"{errs}"
+            )
+
+    async def cmd_kill(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update) or not update.effective_message:
+            return
+        if not self.demo.is_configured or not self.demo.has_allowed_users:
+            await self._reply(update.effective_message, "ℹ️ Aktif/yetkili Binance Demo hesabı yok.")
+            return
+        args = [a.lower() for a in (context.args or [])]
+        if args and args[0] == "now":
+            msg = await self._run_kill_switch()
+            await self._reply(update.effective_message, msg, parse_mode=ParseMode.HTML)
+            return
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("⚠️ EVET, TÜMÜNÜ KAPAT", callback_data="kill_confirm:now"),
+                    InlineKeyboardButton("Vazgeç", callback_data="kill_cancel:now"),
+                ]
+            ]
+        )
+        await self._reply(
+            update.effective_message,
+            "⚠️ <b>ACİL KAPATMA ONAYI</b>\n"
+            "Tüm açık demo emirleri (SL/TP dahil) iptal edilecek, tüm açık demo pozisyonları piyasa emriyle kapatılacak "
+            "ve demo modu <b>KAPALI</b> yapılacak.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
         )
 
     async def cmd_risk(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -796,18 +1018,30 @@ class ScalpTelegramBot:
         if not row or row["closed_at"] is not None or row.get("decision") != "APPROVED":
             await update.effective_message.reply_text(f"#{sig_id} numaralı açık pozisyon bulunamadı.")
             return
-        snap = await self.client.fetch_pair_snapshot(row["symbol"])
-        if not snap or snap.last_price <= 0:
-            await update.effective_message.reply_text("Anlık piyasa fiyatı alınamadı, tekrar deneyin.")
-            return
-        ev = self.journal.manual_close_signal(sig_id, snap.last_price)
+        close_px = 0.0
+        demo_note = ""
+        if self.journal.get_signal_meta(row).get("demo") and self.demo.is_configured:
+            ok, fill_px, err = await self.demo.close_symbol_position(row["symbol"], client_tag=f"c{sig_id}")
+            if not ok:
+                await self._reply(update.effective_message, f"❌ Demo pozisyon kapatılamadı: <code>{html.escape(err)}</code>", parse_mode=ParseMode.HTML)
+                return
+            close_px = fill_px
+            demo_note = " (Demo)"
+        if close_px <= 0:
+            snap = await self.client.fetch_pair_snapshot(row["symbol"])
+            if not snap or snap.last_price <= 0:
+                await update.effective_message.reply_text("Anlık piyasa fiyatı alınamadı, tekrar deneyin.")
+                return
+            close_px = snap.last_price
+        ev = self.journal.manual_close_signal(sig_id, close_px)
         if not ev:
             await update.effective_message.reply_text("Pozisyon kapatılamadı.")
             return
         pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
-        p = self.client.format_price(ev["symbol"], snap.last_price)
-        await update.effective_message.reply_text(
-            f"🛑 <b>Pozisyon Manuel Kapatıldı (#{sig_id})</b>\n"
+        p = self.client.format_price(ev["symbol"], close_px)
+        await self._reply(
+            update.effective_message,
+            f"🛑 <b>Pozisyon Manuel Kapatıldı{demo_note} (#{sig_id})</b>\n"
             f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']}) @ <code>{p}</code>\n"
             f"• Sonuç: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
             f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>",
@@ -823,6 +1057,18 @@ class ScalpTelegramBot:
         if ":" not in data:
             return
         action, arg = data.split(":", 1)
+
+        if action == "kill_cancel":
+            await cq.edit_message_text("İptal edildi; demo pozisyonlara dokunulmadı.")
+            return
+
+        if action == "kill_confirm":
+            if not self.demo.is_configured or not self.demo.has_allowed_users:
+                await cq.edit_message_text("ℹ️ Aktif/yetkili demo hesabı yok.")
+                return
+            msg = await self._run_kill_switch()
+            await cq.edit_message_text(msg, parse_mode=ParseMode.HTML)
+            return
 
         if action == "refresh":
             res = await scan_single_symbol(
@@ -861,18 +1107,30 @@ class ScalpTelegramBot:
                     if cq.message:
                         await self._reply(cq.message, f"ℹ️ #{sig_id} numaralı pozisyon zaten kapalı.")
                     return
-                snap = await self.client.fetch_pair_snapshot(row["symbol"])
-                if not snap or snap.last_price <= 0:
-                    if cq.message:
-                        await self._reply(cq.message, "Anlık fiyat alınamadı, tekrar deneyin.")
-                    return
-                ev = self.journal.manual_close_signal(sig_id, snap.last_price)
+                close_px = 0.0
+                demo_note = ""
+                if self.journal.get_signal_meta(row).get("demo") and self.demo.is_configured:
+                    ok, fill_px, err = await self.demo.close_symbol_position(row["symbol"], client_tag=f"c{sig_id}")
+                    if not ok:
+                        if cq.message:
+                            await self._reply(cq.message, f"❌ Demo pozisyon kapatılamadı: <code>{html.escape(err)}</code>", parse_mode=ParseMode.HTML)
+                        return
+                    close_px = fill_px
+                    demo_note = " (Demo)"
+                if close_px <= 0:
+                    snap = await self.client.fetch_pair_snapshot(row["symbol"])
+                    if not snap or snap.last_price <= 0:
+                        if cq.message:
+                            await self._reply(cq.message, "Anlık fiyat alınamadı, tekrar deneyin.")
+                        return
+                    close_px = snap.last_price
+                ev = self.journal.manual_close_signal(sig_id, close_px)
                 if ev and cq.message:
                     pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
-                    p = self.client.format_price(ev["symbol"], snap.last_price)
+                    p = self.client.format_price(ev["symbol"], close_px)
                     await self._reply(
                         cq.message,
-                        f"🛑 <b>Pozisyon Manuel Kapatıldı (#{sig_id})</b>\n"
+                        f"🛑 <b>Pozisyon Manuel Kapatıldı{demo_note} (#{sig_id})</b>\n"
                         f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']}) @ <code>{p}</code>\n"
                         f"• Sonuç: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
                         f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>",
@@ -886,6 +1144,26 @@ class ScalpTelegramBot:
                 await cq.message.reply_text("⏳ Bu sinyal kartı zaman aşımına uğradı, lütfen yeniden tarayın.")
             return
         _, plan = cached
+
+        if action == "approve" and self._demo_ready():
+            async with self._action_lock:
+                sig_id, rc, err = await self._execute_demo_entry(plan)
+                if err or sig_id is None or rc is None:
+                    if cq.message:
+                        await self._reply(cq.message, f"❌ Demo işlem açılmadı: <code>{html.escape(err)}</code>", parse_mode=ParseMode.HTML)
+                    return
+                card = format_signal_card_tr(plan, self.client.format_price, self.client.format_amount)
+                rc_txt = self._format_demo_receipt_tr(sig_id, rc, auto=False)
+                try:
+                    await cq.edit_message_text(
+                        f"{card}\n\n{rc_txt}",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=self._approved_keyboard(arg, sig_id, plan.symbol, is_demo=True),
+                    )
+                except Exception as exc:
+                    if "not modified" not in str(exc).lower():
+                        _log(f"Demo onay mesajı güncellenemedi: {exc}")
+                return
 
         if action in ("approve", "track"):
             async with self._action_lock:
@@ -966,26 +1244,91 @@ class ScalpTelegramBot:
                     expiry_hours=self.settings.signal_expiry_hours,
                     expiry_hours_1h=self.settings.signal_expiry_hours_1h,
                 )
-                if not events:
-                    continue
-                _log(f"Takipçi: {len(events)} pozisyon güncellemesi")
-                pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
-                for ev in events:
-                    st_tr = STATUS_LABELS_TR.get(ev["new_status"], ev["new_status"])
-                    msg = (
-                        f"🔔 <b>Pozisyon Güncellemesi (#{ev['id']})</b>\n"
-                        f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']})\n"
-                        f"• Durum: <b>{html.escape(st_tr)}</b>\n"
-                        f"• Gerçekleşen: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
-                        f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>"
-                    )
+                if events:
+                    _log(f"Takipçi: {len(events)} pozisyon güncellemesi")
+                    pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
                     targets = self._known_chats or self.settings.allowed_user_ids
-                    for chat_id in targets:
+                    for ev in events:
+                        demo_sync_note = ""
+                        row = self.journal.get_signal_by_id(int(ev["id"]))
+                        meta = self.journal.get_signal_meta(row)
+                        if meta.get("demo") and self.demo.is_configured:
+                            if ev["closed"]:
+                                if ev["new_status"] == "EXPIRED":
+                                    ok_c, _, err_c = await self.demo.close_symbol_position(ev["symbol"], client_tag=f"e{ev['id']}")
+                                    demo_sync_note = "\n🧪 Demo pozisyon süre dolumuyla kapatıldı." if ok_c else f"\n⚠️ Demo kapatma hatası: {html.escape(err_c)}"
+                                else:
+                                    await self.demo.cancel_symbol_orders(ev["symbol"])
+                                    demo_sync_note = "\n🧪 Demo kalan SL/TP emirleri temizlendi."
+                            elif ev["new_status"] in ("TP1_TRAIL", "TP2_BE") and row is not None:
+                                entry_v = float(row["entry"])
+                                cost = float(meta.get("round_trip_cost_pct", 0.0013))
+                                new_sl = (
+                                    float(meta.get("sl_after_tp1", entry_v))
+                                    if ev["new_status"] == "TP1_TRAIL"
+                                    else (entry_v * (1.0 + cost) if ev["direction"] == "LONG" else entry_v * (1.0 - cost))
+                                )
+                                ok_sl, new_sl_id, err_sl = await self.demo.replace_stop_loss(
+                                    ev["symbol"], ev["direction"], new_sl, str(meta.get("demo_sl_id") or ""), client_tag=f"t{ev['id']}"
+                                )
+                                if ok_sl:
+                                    self.journal.update_signal_meta(int(ev["id"]), {"demo_sl_id": new_sl_id})
+                                    demo_sync_note = f"\n🧪 Demo SL taşındı → <code>{self.client.format_price(ev['symbol'], new_sl)}</code>"
+                                else:
+                                    demo_sync_note = f"\n⚠️ Demo SL taşınamadı: {html.escape(err_sl)}"
+
+                        st_tr = STATUS_LABELS_TR.get(ev["new_status"], ev["new_status"])
+                        msg = (
+                            f"🔔 <b>Pozisyon Güncellemesi (#{ev['id']})</b>\n"
+                            f"• <b>{html.escape(ev['symbol'])}</b> ({ev['direction']})\n"
+                            f"• Durum: <b>{html.escape(st_tr)}</b>\n"
+                            f"• Gerçekleşen: <b>{ev['realized_r']:+.2f}R</b> (<b>{ev['realized_usdt']:+.2f}$</b>)\n"
+                            f"• Güncel Kasa: <b>${pf['current_equity']:,.2f}</b>{demo_sync_note}"
+                        )
+                        for chat_id in targets:
+                            try:
+                                sent_m = await app.bot.send_message(chat_id=chat_id, text=msg, parse_mode=ParseMode.HTML)
+                                self._remember_msg(chat_id, sent_m.message_id)
+                            except Exception as exc:
+                                _log(f"Takipçi mesaj hatası ({chat_id}): {exc}")
+
+                # Reconcile open demo-backed journal rows with actual Binance Demo positions
+                if self.demo.is_configured and self.demo.has_allowed_users:
+                    demo_open_rows = [
+                        r for r in self.journal.get_open_signals() if self.journal.get_signal_meta(r).get("demo")
+                    ]
+                    if demo_open_rows:
                         try:
-                            sent_m = await app.bot.send_message(chat_id=chat_id, text=msg, parse_mode=ParseMode.HTML)
-                            self._remember_msg(chat_id, sent_m.message_id)
+                            dsnap = await self.demo.fetch_account_snapshot()
+                            live_syms = {p.symbol for p in dsnap.positions}
+                            targets = self._known_chats or self.settings.allowed_user_ids
+                            for r in demo_open_rows:
+                                if r["symbol"] not in live_syms:
+                                    await self.demo.cancel_symbol_orders(r["symbol"])
+                                    px = float(r["entry"])
+                                    try:
+                                        ps = await self.client.fetch_pair_snapshot(r["symbol"])
+                                        if ps and ps.last_price > 0:
+                                            px = ps.last_price
+                                    except Exception:
+                                        pass
+                                    ev_r = self.journal.manual_close_signal(int(r["id"]), px)
+                                    if ev_r:
+                                        pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+                                        msg = (
+                                            f"🧪 <b>Demo Pozisyon Borsada Kapandı (#{r['id']})</b>\n"
+                                            f"• <b>{html.escape(r['symbol'])}</b> ({r['direction']}) — Kalan emirler temizlendi.\n"
+                                            f"• Tahmini: <b>{ev_r['realized_r']:+.2f}R</b> ({ev_r['realized_usdt']:+.2f}$) | "
+                                            f"Kasa: <b>${pf['current_equity']:,.2f}</b>"
+                                        )
+                                        for chat_id in targets:
+                                            try:
+                                                sm = await app.bot.send_message(chat_id=chat_id, text=msg, parse_mode=ParseMode.HTML)
+                                                self._remember_msg(chat_id, sm.message_id)
+                                            except Exception:
+                                                pass
                         except Exception as exc:
-                            _log(f"Takipçi mesaj hatası ({chat_id}): {exc}")
+                            _log(f"Demo pozisyon senkron hatası: {exc}")
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -1069,6 +1412,16 @@ class ScalpTelegramBot:
                     card = format_signal_card_tr(plan, self.client.format_price, self.client.format_amount)
                     text = f"🔔 <b>OTOMATİK SCALP SİNYALİ</b>{loss_warn}\n\n{card}"
                     kb = self._plan_keyboard(key, plan.symbol)
+                    if self._demo_ready(require_auto=True):
+                        async with self._action_lock:
+                            d_id, d_rc, d_err = await self._execute_demo_entry(plan)
+                        if d_id is not None and d_rc is not None:
+                            open_symbols.add(plan.symbol)
+                            text = f"{card}\n\n{self._format_demo_receipt_tr(d_id, d_rc, auto=True)}"
+                            kb = self._approved_keyboard(key, d_id, plan.symbol, is_demo=True)
+                            _log(f"Oto-demo açıldı: #{d_id} {plan.symbol} {plan.direction} qty={d_rc.filled_qty} @ {d_rc.avg_price}")
+                        else:
+                            text += f"\n\nℹ️ <i>Demo oto-emir atlandı: {html.escape(d_err)}</i>"
                     for chat_id in targets:
                         try:
                             sent_m = await app.bot.send_message(
@@ -1102,6 +1455,9 @@ class ScalpTelegramBot:
             await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
         except Exception as exc:
             _log(f"Komut menüsü güncellenemedi: {exc}")
+        if self.demo.is_configured:
+            ok_d, msg_d = await self.demo.connect()
+            _log(f"Demo başlatma: {'OK' if ok_d else 'HATA'} — {msg_d}")
         if self.settings.enable_liq_stream:
             self.liq_tracker.start()
         self._tracker_task = asyncio.create_task(self._tracker_loop(app))
@@ -1109,7 +1465,8 @@ class ScalpTelegramBot:
         _log(
             f"Bot hazır | top_n={self.settings.top_n_pairs} | "
             f"kasa=${self.settings.account_equity_usdt:,.1f} | "
-            f"risk=%{self.settings.risk_per_trade_pct:.2f} | liq_stream={self.settings.enable_liq_stream}"
+            f"risk=%{self.settings.risk_per_trade_pct:.2f} | "
+            f"liq_stream={self.settings.enable_liq_stream} | demo={self.demo_mode if self.demo.is_configured else 'off'}"
         )
 
     async def _post_shutdown(self, app: Application) -> None:
@@ -1121,6 +1478,7 @@ class ScalpTelegramBot:
                     await task
                 except asyncio.CancelledError:
                     pass
+        await self.demo.close()
         await self.client.close()
 
     def build_application(self) -> Application:
@@ -1139,6 +1497,8 @@ class ScalpTelegramBot:
         app.add_handler(CommandHandler(["portfoy", "portfolio"], self.cmd_portfolio))
         app.add_handler(CommandHandler("stats", self.cmd_stats))
         app.add_handler(CommandHandler(["durum", "status"], self.cmd_status))
+        app.add_handler(CommandHandler("demo", self.cmd_demo))
+        app.add_handler(CommandHandler("kill", self.cmd_kill))
         app.add_handler(CommandHandler(["clear", "temizle"], self.cmd_clear))
         app.add_handler(CommandHandler("open", self.cmd_open))
         app.add_handler(CommandHandler("close", self.cmd_close))

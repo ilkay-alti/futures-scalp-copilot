@@ -1,0 +1,676 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import re
+from typing import Any
+from urllib.parse import urlparse
+import uuid
+
+import ccxt.async_support as ccxt
+
+from src.risk.planner import TradePlan
+
+ALLOWED_DEMO_HOST = "demo-fapi.binance.com"
+_CID_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+@dataclass
+class DemoOrderReceipt:
+    symbol: str
+    direction: str
+    entry_order_id: str
+    filled_qty: float
+    avg_price: float
+    sl_order_id: str
+    sl_price: float
+    tp_order_ids: list[str] = field(default_factory=list)
+    leverage: int = 1
+    notional_usdt: float = 0.0
+    warnings_tr: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DemoExecutionResult:
+    ok: bool
+    receipt: DemoOrderReceipt | None = None
+    error_tr: str = ""
+    emergency_closed: bool = False
+
+
+@dataclass
+class DemoPosition:
+    symbol: str
+    direction: str
+    contracts: float
+    entry_price: float
+    mark_price: float
+    unrealized_pnl: float
+    leverage: int
+    margin_mode: str
+
+
+@dataclass
+class DemoAccountSnapshot:
+    usdt_total: float = 0.0
+    usdt_free: float = 0.0
+    positions: list[DemoPosition] = field(default_factory=list)
+    open_orders_count: int = 0
+    open_trigger_orders_count: int = 0
+
+
+def _make_client_id(tag: str) -> str:
+    clean = _CID_SAFE_RE.sub("", tag)[:18] or "ord"
+    suffix = uuid.uuid4().hex[:6]
+    return f"fsc_{clean}_{suffix}"[:32]
+
+
+def _extract_order_id(order: dict[str, Any] | None) -> str:
+    if not isinstance(order, dict):
+        return ""
+    raw_id = order.get("id")
+    if raw_id:
+        return str(raw_id)
+    info = order.get("info")
+    if isinstance(info, dict):
+        for k in ("algoId", "orderId", "clientAlgoId", "clientOrderId"):
+            if info.get(k):
+                return str(info[k])
+    return ""
+
+
+class BinanceDemoExecutor:
+    """Strictly demo-only Binance USDT-M Futures order executor.
+
+    Hard-locked to https://demo-fapi.binance.com via CCXT enable_demo_trading(True)
+    and explicit hostname assertions prior to every private API call.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        api_secret: str,
+        allowed_user_ids: set[int],
+        max_price_deviation_pct: float = 0.005,
+        max_notional_usdt: float = 2000.0,
+    ) -> None:
+        self._api_key = (api_key or "").strip()
+        self._api_secret = (api_secret or "").strip()
+        self._allowed_user_ids = set(allowed_user_ids)
+        self.max_price_deviation_pct = max(0.001, float(max_price_deviation_pct))
+        self.max_notional_usdt = max(10.0, float(max_notional_usdt))
+        self._lock = asyncio.Lock()
+        self._markets_loaded = False
+        self._connected = False
+        self.last_error_tr: str = ""
+
+        self.exchange = ccxt.binanceusdm(
+            {
+                "apiKey": self._api_key,
+                "secret": self._api_secret,
+                "enableRateLimit": True,
+                "timeout": 15000,
+                "options": {
+                    "defaultType": "future",
+                    "adjustForTimeDifference": True,
+                },
+            }
+        )
+        # Hard-lock exclusively to Binance Demo Trading (demo-fapi.binance.com)
+        self.exchange.enable_demo_trading(True)
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._api_key and self._api_secret)
+
+    @property
+    def has_allowed_users(self) -> bool:
+        return bool(self._allowed_user_ids)
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def _safe_err(self, exc: Exception) -> str:
+        msg = str(exc) or exc.__class__.__name__
+        if self._api_key:
+            msg = msg.replace(self._api_key, "***")
+        if self._api_secret:
+            msg = msg.replace(self._api_secret, "***")
+        return msg.replace("\n", " ").strip()[:240]
+
+    def _assert_demo_only(self) -> None:
+        """Fail-closed security gate blocking any non-demo host or unrestricted Telegram bot."""
+        if not self.is_configured:
+            raise RuntimeError("Demo API anahtarları tanımlı değil.")
+        if not self._allowed_user_ids:
+            raise RuntimeError("Güvenlik kilidi: TELEGRAM_ALLOWED_USER_IDS boşken demo emir yürütme kapalıdır.")
+        api_urls = self.exchange.urls.get("api")
+        if not isinstance(api_urls, dict):
+            raise RuntimeError("Güvenlik kilidi: Geçersiz borsa API URL yapısı.")
+        checked = 0
+        for key in ("fapiPrivate", "fapiPrivateV2", "fapiPrivateV3"):
+            raw = api_urls.get(key)
+            if not raw:
+                continue
+            parsed = urlparse(str(raw))
+            if parsed.scheme != "https" or parsed.hostname != ALLOWED_DEMO_HOST:
+                raise RuntimeError(f"Güvenlik kilidi: Mainnet/yetkisiz uç nokta engellendi ({key}={parsed.hostname}).")
+            checked += 1
+        if checked == 0:
+            raise RuntimeError("Güvenlik kilidi: fapiPrivate URL bulunamadı.")
+
+    async def connect(self) -> tuple[bool, str]:
+        if not self.is_configured:
+            return False, "Demo API anahtarları ayarlı değil."
+        try:
+            self._assert_demo_only()
+            async with self._lock:
+                if not self._markets_loaded:
+                    await self.exchange.load_markets()
+                    self._markets_loaded = True
+                # Verify key validity with lightweight balance read
+                bal = await self.exchange.fetch_balance()
+                # Enforce One-Way position mode (ignore -4059 already set)
+                try:
+                    await self.exchange.set_position_mode(False)
+                except Exception as exc:
+                    if "-4059" not in str(exc):
+                        pass
+                self._connected = True
+                self.last_error_tr = ""
+                usdt = float((bal.get("USDT") or {}).get("total") or 0.0)
+                return True, f"Demo bağlı ({ALLOWED_DEMO_HOST} | USDT: ${usdt:,.2f})"
+        except Exception as exc:
+            self._connected = False
+            self.last_error_tr = self._safe_err(exc)
+            return False, self.last_error_tr
+
+    async def close(self) -> None:
+        self._connected = False
+        try:
+            await self.exchange.close()
+        except Exception:
+            pass
+
+    def _round_qty(self, symbol: str, qty: float) -> float:
+        if qty <= 0:
+            return 0.0
+        try:
+            return float(self.exchange.amount_to_precision(symbol, qty))
+        except Exception:
+            return 0.0
+
+    def _round_price(self, symbol: str, price: float) -> float:
+        if price <= 0:
+            return 0.0
+        try:
+            return float(self.exchange.price_to_precision(symbol, price))
+        except Exception:
+            return 0.0
+
+    def _min_notional(self, symbol: str, price: float) -> float:
+        mkt = self.exchange.markets.get(symbol, {})
+        limits = mkt.get("limits", {})
+        min_cost = float((limits.get("cost") or {}).get("min") or 5.0)
+        min_amt = float((limits.get("amount") or {}).get("min") or 0.0)
+        return max(5.0, min_cost, (min_amt * price) if (price > 0 and min_amt > 0) else 0.0)
+
+    async def _get_mark_price(self, symbol: str) -> float:
+        tk = await self.exchange.fetch_ticker(symbol)
+        info = tk.get("info") if isinstance(tk.get("info"), dict) else {}
+        return float(tk.get("mark") or info.get("markPrice") or tk.get("last") or 0.0)
+
+    async def _get_position_size(self, symbol: str) -> tuple[float, str]:
+        """Returns (abs_contracts, 'LONG'|'SHORT'|''). Caller holds self._lock."""
+        positions = await self.exchange.fetch_positions([symbol])
+        for pos in positions:
+            if pos.get("symbol") != symbol:
+                continue
+            contracts = abs(float(pos.get("contracts") or 0.0))
+            if contracts <= 0:
+                continue
+            side_raw = str(pos.get("side") or "").lower()
+            direction = "LONG" if side_raw == "long" else ("SHORT" if side_raw == "short" else "")
+            if not direction:
+                amt = float((pos.get("info") or {}).get("positionAmt") or 0.0)
+                direction = "LONG" if amt > 0 else "SHORT"
+            return contracts, direction
+        return 0.0, ""
+
+    async def _cancel_symbol_orders_unlocked(self, symbol: str) -> int:
+        cancelled = 0
+        for params in ({}, {"trigger": True}):
+            try:
+                res = await self.exchange.cancel_all_orders(symbol, params=params)
+                if isinstance(res, list):
+                    cancelled += len(res)
+                else:
+                    cancelled += 1
+            except Exception:
+                pass
+        return cancelled
+
+    async def cancel_symbol_orders(self, symbol: str) -> int:
+        self._assert_demo_only()
+        async with self._lock:
+            if not self._markets_loaded:
+                await self.exchange.load_markets()
+                self._markets_loaded = True
+            return await self._cancel_symbol_orders_unlocked(symbol)
+
+    async def _place_stop_loss_unlocked(
+        self,
+        symbol: str,
+        direction: str,
+        sl_price: float,
+        qty: float,
+        tag: str,
+    ) -> tuple[str, float, str]:
+        """Places server-side MARK_PRICE STOP_MARKET (closePosition, fallback reduceOnly)."""
+        exit_side = "sell" if direction == "LONG" else "buy"
+        sl_px = self._round_price(symbol, sl_price)
+        if sl_px <= 0:
+            return "", 0.0, "Geçersiz SL fiyatı"
+
+        last_err = ""
+        # Primary: closePosition=True protects entire symbol position regardless of partial fills
+        try:
+            order = await self.exchange.create_order(
+                symbol,
+                "STOP_MARKET",
+                exit_side,
+                None,
+                None,
+                {
+                    "triggerPrice": sl_px,
+                    "closePosition": True,
+                    "workingType": "MARK_PRICE",
+                    "priceProtect": True,
+                    "clientOrderId": _make_client_id(f"{tag}_sl"),
+                },
+            )
+            return _extract_order_id(order), sl_px, ""
+        except Exception as exc:
+            last_err = self._safe_err(exc)
+
+        # Fallback: reduceOnly=True with explicit qty
+        if qty > 0:
+            try:
+                order = await self.exchange.create_order(
+                    symbol,
+                    "STOP_MARKET",
+                    exit_side,
+                    qty,
+                    None,
+                    {
+                        "triggerPrice": sl_px,
+                        "reduceOnly": True,
+                        "workingType": "MARK_PRICE",
+                        "clientOrderId": _make_client_id(f"{tag}_slr"),
+                    },
+                )
+                return _extract_order_id(order), sl_px, ""
+            except Exception as exc:
+                last_err = self._safe_err(exc)
+
+        return "", sl_px, last_err
+
+    async def _emergency_flatten_unlocked(self, symbol: str, direction: str, qty: float, tag: str) -> bool:
+        exit_side = "sell" if direction == "LONG" else "buy"
+        try:
+            await self._cancel_symbol_orders_unlocked(symbol)
+            live_qty, live_dir = await self._get_position_size(symbol)
+            close_qty = live_qty if live_qty > 0 else qty
+            if close_qty <= 0:
+                return True
+            if live_dir:
+                exit_side = "sell" if live_dir == "LONG" else "buy"
+            await self.exchange.create_order(
+                symbol,
+                "market",
+                exit_side,
+                close_qty,
+                None,
+                {"reduceOnly": True, "clientOrderId": _make_client_id(f"{tag}_emg")},
+            )
+            return True
+        except Exception:
+            return False
+
+    async def open_plan(self, plan: TradePlan, client_tag: str = "sig") -> DemoExecutionResult:
+        """Executes a TradePlan on Binance Demo with isolated margin, mandatory SL, and TP legs."""
+        try:
+            self._assert_demo_only()
+        except Exception as exc:
+            return DemoExecutionResult(ok=False, error_tr=self._safe_err(exc))
+
+        if plan.notional_usdt <= 0 or plan.notional_usdt > self.max_notional_usdt:
+            return DemoExecutionResult(
+                ok=False,
+                error_tr=f"Güvenlik kilidi: Pozisyon tutarı (${plan.notional_usdt:.1f}) tavanı (${self.max_notional_usdt:.0f}) aşıyor.",
+            )
+
+        async with self._lock:
+            try:
+                if not self._markets_loaded:
+                    await self.exchange.load_markets()
+                    self._markets_loaded = True
+                if plan.symbol not in self.exchange.markets:
+                    return DemoExecutionResult(ok=False, error_tr=f"{plan.symbol} demo borsada aktif değil.")
+
+                existing_qty, _ = await self._get_position_size(plan.symbol)
+                if existing_qty > 0:
+                    return DemoExecutionResult(ok=False, error_tr=f"{plan.symbol} için demo hesapta zaten açık pozisyon var.")
+
+                demo_px = await self._get_mark_price(plan.symbol)
+                if demo_px <= 0:
+                    return DemoExecutionResult(ok=False, error_tr="Demo anlık fiyatı alınamadı.")
+
+                dev = abs(demo_px - plan.entry_price) / max(1e-9, plan.entry_price)
+                if dev > self.max_price_deviation_pct:
+                    return DemoExecutionResult(
+                        ok=False,
+                        error_tr=(
+                            f"Fiyat sapma kilidi: Demo ({demo_px}) mainnet ({plan.entry_price}) "
+                            f"farkı %{dev * 100:.2f} > %{self.max_price_deviation_pct * 100:.2f}"
+                        ),
+                    )
+
+                min_not = self._min_notional(plan.symbol, demo_px)
+                qty = self._round_qty(plan.symbol, plan.notional_usdt / demo_px)
+                if qty <= 0 or qty * demo_px < min_not:
+                    return DemoExecutionResult(
+                        ok=False,
+                        error_tr=f"Demo miktar/tutar ({qty} ≈ ${qty * demo_px:.2f}) minimum sınır (${min_not:.2f}) altında.",
+                    )
+
+                # Isolate margin and set safe leverage before entering
+                try:
+                    await self.exchange.set_margin_mode("isolated", plan.symbol)
+                except Exception as exc:
+                    if "-4046" not in str(exc) and "No need to change margin type" not in str(exc):
+                        return DemoExecutionResult(ok=False, error_tr=f"İzole marjin ayarlanamadı: {self._safe_err(exc)}")
+                await self.exchange.set_leverage(int(plan.recommended_leverage), plan.symbol)
+
+                # Clean any stale orders on this symbol before opening
+                await self._cancel_symbol_orders_unlocked(plan.symbol)
+
+                entry_side = "buy" if plan.direction == "LONG" else "sell"
+                entry_order = await self.exchange.create_order(
+                    plan.symbol,
+                    "market",
+                    entry_side,
+                    qty,
+                    None,
+                    {"clientOrderId": _make_client_id(f"{client_tag}_ent")},
+                )
+                entry_id = _extract_order_id(entry_order)
+                filled = float(entry_order.get("filled") or 0.0)
+                if filled <= 0:
+                    live_qty, _ = await self._get_position_size(plan.symbol)
+                    filled = live_qty if live_qty > 0 else qty
+                avg_px = float(entry_order.get("average") or entry_order.get("price") or demo_px)
+                filled = self._round_qty(plan.symbol, filled) or qty
+
+                # Validate SL side against actual fill/mark before placing; if breached, flatten immediately
+                cur_mark = await self._get_mark_price(plan.symbol) or avg_px
+                sl_target = plan.stop_loss
+                sl_valid = (sl_target < cur_mark) if plan.direction == "LONG" else (sl_target > cur_mark)
+                if not sl_valid:
+                    fl = await self._emergency_flatten_unlocked(plan.symbol, plan.direction, filled, client_tag)
+                    return DemoExecutionResult(
+                        ok=False,
+                        error_tr="SL seviyesi anlık fiyatın tersinde kaldı; pozisyon güvenlik için acil kapatıldı.",
+                        emergency_closed=fl,
+                    )
+
+                sl_id, sl_px, sl_err = await self._place_stop_loss_unlocked(
+                    plan.symbol, plan.direction, sl_target, filled, client_tag
+                )
+                if sl_err:
+                    fl = await self._emergency_flatten_unlocked(plan.symbol, plan.direction, filled, client_tag)
+                    return DemoExecutionResult(
+                        ok=False,
+                        error_tr=f"Stop Loss kurulamadı ({sl_err}); pozisyon acil kapatıldı={fl}.",
+                        emergency_closed=fl,
+                    )
+
+                # Attach TP legs (best effort; position is already protected by server-side SL)
+                warnings: list[str] = []
+                tp_ids: list[str] = []
+                exit_side = "sell" if plan.direction == "LONG" else "buy"
+                legs = [
+                    ("tp1", plan.tp_weights[0], plan.tp1),
+                    ("tp2", plan.tp_weights[1], plan.tp2),
+                    ("tp3", plan.tp_weights[2], plan.tp3),
+                ]
+                active_legs = [(lbl, w, px) for lbl, w, px in legs if w > 0 and px > 0]
+                rem_qty = filled
+                for idx, (lbl, w, raw_px) in enumerate(active_legs):
+                    tp_px = self._round_price(plan.symbol, raw_px)
+                    is_last = idx == len(active_legs) - 1
+                    leg_qty = self._round_qty(plan.symbol, rem_qty if is_last else filled * w)
+                    if leg_qty <= 0 or leg_qty * tp_px < min_not:
+                        warnings.append(f"{lbl.upper()} min. sınır altında, atlandı")
+                        continue
+                    tp_side_ok = (tp_px > cur_mark) if plan.direction == "LONG" else (tp_px < cur_mark)
+                    if not tp_side_ok:
+                        warnings.append(f"{lbl.upper()} fiyat geçti, atlandı")
+                        continue
+                    try:
+                        tp_ord = await self.exchange.create_order(
+                            plan.symbol,
+                            "TAKE_PROFIT_MARKET",
+                            exit_side,
+                            leg_qty,
+                            None,
+                            {
+                                "triggerPrice": tp_px,
+                                "reduceOnly": True,
+                                "workingType": "MARK_PRICE",
+                                "clientOrderId": _make_client_id(f"{client_tag}_{lbl}"),
+                            },
+                        )
+                        tp_ids.append(_extract_order_id(tp_ord))
+                        rem_qty = max(0.0, rem_qty - leg_qty)
+                    except Exception as exc:
+                        warnings.append(f"{lbl.upper()} kurulamadı: {self._safe_err(exc)[:80]}")
+
+                return DemoExecutionResult(
+                    ok=True,
+                    receipt=DemoOrderReceipt(
+                        symbol=plan.symbol,
+                        direction=plan.direction,
+                        entry_order_id=entry_id,
+                        filled_qty=filled,
+                        avg_price=avg_px,
+                        sl_order_id=sl_id,
+                        sl_price=sl_px,
+                        tp_order_ids=tp_ids,
+                        leverage=int(plan.recommended_leverage),
+                        notional_usdt=filled * avg_px,
+                        warnings_tr=warnings,
+                    ),
+                )
+            except Exception as exc:
+                return DemoExecutionResult(ok=False, error_tr=self._safe_err(exc))
+
+    async def replace_stop_loss(
+        self,
+        symbol: str,
+        direction: str,
+        new_sl: float,
+        old_sl_id: str = "",
+        client_tag: str = "trl",
+    ) -> tuple[bool, str, str]:
+        """Cancels old SL trigger order and places a tighter SL on Binance Demo."""
+        try:
+            self._assert_demo_only()
+        except Exception as exc:
+            return False, "", self._safe_err(exc)
+
+        async with self._lock:
+            try:
+                if not self._markets_loaded:
+                    await self.exchange.load_markets()
+                    self._markets_loaded = True
+                qty, _ = await self._get_position_size(symbol)
+                if qty <= 0:
+                    return False, "", "Açık demo pozisyon yok"
+                mark = await self._get_mark_price(symbol)
+                if mark > 0 and ((direction == "LONG" and new_sl >= mark) or (direction == "SHORT" and new_sl <= mark)):
+                    return False, "", "Yeni SL anlık mark fiyatını geçmiş; taşınmadı"
+                if old_sl_id:
+                    try:
+                        await self.exchange.cancel_order(old_sl_id, symbol, params={"trigger": True})
+                    except Exception:
+                        pass
+                sl_id, _, err = await self._place_stop_loss_unlocked(symbol, direction, new_sl, qty, client_tag)
+                if err:
+                    return False, "", err
+                return True, sl_id, ""
+            except Exception as exc:
+                return False, "", self._safe_err(exc)
+
+    async def close_symbol_position(self, symbol: str, client_tag: str = "cls") -> tuple[bool, float, str]:
+        """Cancels all regular/trigger orders for symbol and market-closes any open position."""
+        try:
+            self._assert_demo_only()
+        except Exception as exc:
+            return False, 0.0, self._safe_err(exc)
+
+        async with self._lock:
+            try:
+                if not self._markets_loaded:
+                    await self.exchange.load_markets()
+                    self._markets_loaded = True
+                await self._cancel_symbol_orders_unlocked(symbol)
+                qty, direction = await self._get_position_size(symbol)
+                if qty <= 0:
+                    return True, 0.0, ""
+                exit_side = "sell" if direction == "LONG" else "buy"
+                order = await self.exchange.create_order(
+                    symbol,
+                    "market",
+                    exit_side,
+                    qty,
+                    None,
+                    {"reduceOnly": True, "clientOrderId": _make_client_id(f"{client_tag}_cls")},
+                )
+                avg_px = float(order.get("average") or order.get("price") or 0.0)
+                return True, avg_px, ""
+            except Exception as exc:
+                return False, 0.0, self._safe_err(exc)
+
+    async def fetch_account_snapshot(self) -> DemoAccountSnapshot:
+        self._assert_demo_only()
+        async with self._lock:
+            if not self._markets_loaded:
+                await self.exchange.load_markets()
+                self._markets_loaded = True
+            bal = await self.exchange.fetch_balance()
+            usdt = bal.get("USDT") or {}
+            total = float(usdt.get("total") or 0.0)
+            free = float(usdt.get("free") or 0.0)
+
+            raw_pos = await self.exchange.fetch_positions()
+            positions: list[DemoPosition] = []
+            for p in raw_pos:
+                contracts = abs(float(p.get("contracts") or 0.0))
+                if contracts <= 0:
+                    continue
+                side_raw = str(p.get("side") or "").lower()
+                direction = "LONG" if side_raw == "long" else "SHORT"
+                positions.append(
+                    DemoPosition(
+                        symbol=str(p.get("symbol") or ""),
+                        direction=direction,
+                        contracts=contracts,
+                        entry_price=float(p.get("entryPrice") or 0.0),
+                        mark_price=float(p.get("markPrice") or 0.0),
+                        unrealized_pnl=float(p.get("unrealizedPnl") or 0.0),
+                        leverage=int(float(p.get("leverage") or 1)),
+                        margin_mode=str(p.get("marginMode") or "isolated"),
+                    )
+                )
+
+            reg_cnt = 0
+            trg_cnt = 0
+            try:
+                reg = await self.exchange.fetch_open_orders()
+                reg_cnt = len(reg) if isinstance(reg, list) else 0
+            except Exception:
+                pass
+            try:
+                trg = await self.exchange.fetch_open_orders(params={"trigger": True})
+                trg_cnt = len(trg) if isinstance(trg, list) else 0
+            except Exception:
+                pass
+
+            return DemoAccountSnapshot(
+                usdt_total=total,
+                usdt_free=free,
+                positions=positions,
+                open_orders_count=reg_cnt,
+                open_trigger_orders_count=trg_cnt,
+            )
+
+    async def kill_all(self) -> dict[str, Any]:
+        """Emergency panic routine: cancels all regular/trigger orders and flattens every open position."""
+        self._assert_demo_only()
+        async with self._lock:
+            if not self._markets_loaded:
+                await self.exchange.load_markets()
+                self._markets_loaded = True
+            symbols: set[str] = set()
+            open_pos: list[tuple[str, str, float]] = []
+            errors: list[str] = []
+
+            for params in ({}, {"trigger": True}):
+                try:
+                    ords = await self.exchange.fetch_open_orders(params=params)
+                    for o in ords or []:
+                        if o.get("symbol"):
+                            symbols.add(str(o["symbol"]))
+                except Exception as exc:
+                    errors.append(self._safe_err(exc))
+
+            try:
+                raw_pos = await self.exchange.fetch_positions()
+                for p in raw_pos or []:
+                    c = abs(float(p.get("contracts") or 0.0))
+                    if c > 0 and p.get("symbol"):
+                        sym = str(p["symbol"])
+                        symbols.add(sym)
+                        d = "LONG" if str(p.get("side") or "").lower() == "long" else "SHORT"
+                        open_pos.append((sym, d, c))
+            except Exception as exc:
+                errors.append(self._safe_err(exc))
+
+            cancelled_syms = 0
+            for sym in sorted(symbols):
+                await self._cancel_symbol_orders_unlocked(sym)
+                cancelled_syms += 1
+
+            closed_syms: list[str] = []
+            for sym, direction, qty in open_pos:
+                exit_side = "sell" if direction == "LONG" else "buy"
+                try:
+                    await self.exchange.create_order(
+                        sym,
+                        "market",
+                        exit_side,
+                        qty,
+                        None,
+                        {"reduceOnly": True, "clientOrderId": _make_client_id("kill")},
+                    )
+                    closed_syms.append(sym)
+                except Exception as exc:
+                    errors.append(f"{sym}: {self._safe_err(exc)}")
+
+            return {
+                "cancelled_symbols": cancelled_syms,
+                "closed_positions": closed_syms,
+                "errors": errors,
+            }
