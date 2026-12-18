@@ -7,12 +7,21 @@ from typing import Awaitable, Callable
 import pandas as pd
 
 from src.analysis.indicators import enrich_indicators
+from src.analysis.market_map import (
+    LiveLiquidationTracker,
+    RsiHeatmap,
+    RsiHeatmapEntry,
+    compute_rsi_heatmap,
+    estimate_liquidation_map,
+)
 from src.analysis.scorer import (
     BtcRegime,
     DerivativesSnapshot,
+    Direction,
     SetupSignal,
     evaluate_btc_regime,
     evaluate_symbol_setup,
+    has_1h_oi_candidate,
 )
 from src.config import Settings
 from src.exchange.binance_client import BinanceFuturesClient, PairSnapshot
@@ -27,6 +36,7 @@ class UniverseScanOutput:
     scanned_count: int
     plans: list[TradePlan] = field(default_factory=list)
     near_misses_tr: list[str] = field(default_factory=list)
+    heatmap: RsiHeatmap | None = None
 
 
 @dataclass
@@ -38,13 +48,196 @@ class SingleScanOutput:
     diagnostics_tr: list[str] = field(default_factory=list)
 
 
+def _is_5m_session_blocked(btc_5m: pd.DataFrame, settings: Settings) -> bool:
+    if len(btc_5m) < 2 or not isinstance(btc_5m.index, pd.DatetimeIndex):
+        return False
+    last_ts = btc_5m.index[-2]
+    utc_ts = last_ts.tz_convert("UTC") if last_ts.tz is not None else last_ts.tz_localize("UTC")
+    close_hour = (utc_ts + pd.Timedelta(minutes=5)).hour
+    if settings.block_vwap_reset_hours and close_hour in (0, 1):
+        return True
+    if settings.enable_session_filter and not (settings.session_start_utc <= close_hour <= settings.session_end_utc):
+        return True
+    return False
+
+
+def _expected_sl_dist(sig: SetupSignal) -> float:
+    if sig.setup_type == "EXTREME_REVERSAL":
+        return 1.8 * sig.atr_15m
+    if sig.signal_tf == "1h":
+        return 2.0 * sig.atr_1h
+    return 2.0 * sig.atr_5m
+
+
+def _apply_liq_map_and_evaluate(
+    symbol: str,
+    e5: pd.DataFrame,
+    e15: pd.DataFrame,
+    e1h: pd.DataFrame,
+    live_price: float,
+    btc_regime: BtcRegime,
+    deriv: DerivativesSnapshot,
+    settings: Settings,
+    drop_live_bar: bool = True,
+):
+    """Two-pass exact evaluation: identifies winning setup/dir/tf first, then attaches liq trap/magnet."""
+    probe = evaluate_symbol_setup(
+        symbol=symbol,
+        df_5m=e5,
+        df_15m=e15,
+        df_1h=e1h,
+        live_price=live_price,
+        btc_regime=btc_regime,
+        deriv=deriv,
+        settings=settings,
+        drop_live_bar=drop_live_bar,
+        precomputed=True,
+    )
+    if probe.signal is None:
+        return probe
+
+    sig = probe.signal
+    entry = live_price if live_price > 0 else sig.signal_close
+    sl_dist = _expected_sl_dist(sig)
+    lmap = estimate_liquidation_map(e1h, entry, lookback=72)
+    trap = lmap.nearest_trap(sig.direction, entry, sl_dist)
+    magnet = lmap.nearest_magnet(sig.direction, entry, sl_dist)
+    if trap is None and magnet is None:
+        return probe
+
+    deriv.liq_trap_price = trap.price if trap is not None else None
+    deriv.liq_magnet_price = magnet.price if magnet is not None else None
+    return evaluate_symbol_setup(
+        symbol=symbol,
+        df_5m=e5,
+        df_15m=e15,
+        df_1h=e1h,
+        live_price=live_price,
+        btc_regime=btc_regime,
+        deriv=deriv,
+        settings=settings,
+        drop_live_bar=drop_live_bar,
+        precomputed=True,
+    )
+
+
+def _needs_5m_ac(
+    pair: PairSnapshot,
+    e1h: pd.DataFrame,
+    e15: pd.DataFrame,
+    btc_regime: BtcRegime,
+    hm_entry: RsiHeatmapEntry | None,
+    settings: Settings,
+) -> bool:
+    """Fast 1h/15m + heatmap pre-filter to skip unnecessary 5m OHLCV fetches on ~80% of pairs."""
+    if len(e1h) < 210 or len(e15) < 210:
+        return False
+    if settings.enable_setup_b_reversal:
+        return True
+    r1h = e1h.iloc[-1]
+    r15 = e15.iloc[-1]
+    c1h, e50_1h, e200_1h = float(r1h["close"]), float(r1h["ema50"]), float(r1h["ema200"])
+    c15, e50_15 = float(r15["close"]), float(r15["ema50"])
+    is_btc = pair.symbol == "BTC/USDT:USDT"
+
+    for direction in ("LONG", "SHORT"):
+        if direction == "LONG":
+            if not (c1h > e50_1h > e200_1h and c15 >= e50_15):
+                continue
+            if settings.require_btc_1h_trend and btc_regime.macro_1h_bias != "BULLISH":
+                continue
+            if not is_btc and (btc_regime.bias == "BEARISH" or btc_regime.shock == "DUMP"):
+                continue
+            if pair.funding_rate > 0.0005:
+                continue
+            if settings.enable_rsi_heatmap_filter and hm_entry is not None:
+                if not (
+                    hm_entry.rsi_1h_pct >= settings.rsi_heatmap_1h_min_pct
+                    and hm_entry.rsi_15m_pct <= settings.rsi_heatmap_15m_max_pct
+                ):
+                    continue
+            return True
+        else:
+            if not (c1h < e50_1h < e200_1h and c15 <= e50_15):
+                continue
+            if settings.require_btc_1h_trend and btc_regime.macro_1h_bias != "BEARISH":
+                continue
+            if not is_btc and (btc_regime.bias == "BULLISH" or btc_regime.shock == "PUMP"):
+                continue
+            if pair.funding_rate < -0.0005:
+                continue
+            if settings.enable_rsi_heatmap_filter and hm_entry is not None:
+                if not (
+                    hm_entry.rsi_1h_pct <= (100.0 - settings.rsi_heatmap_1h_min_pct)
+                    and hm_entry.rsi_15m_pct >= (100.0 - settings.rsi_heatmap_15m_max_pct)
+                ):
+                    continue
+            return True
+    return False
+
+
+async def build_market_heatmap(
+    client: BinanceFuturesClient,
+    settings: Settings,
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[RsiHeatmap, BtcRegime, int]:
+    """Fetches 1h/15m bars for Top-N liquid pairs and computes the cross-sectional RSI heatmap."""
+    universe = await client.fetch_universe_snapshot(
+        top_n=settings.top_n_pairs,
+        min_quote_volume_usdt=settings.min_quote_volume_usdt,
+    )
+    total = len(universe)
+    btc_5m, btc_15m, btc_1h = await asyncio.gather(
+        client.fetch_ohlcv_df("BTC/USDT:USDT", "5m", limit=250),
+        client.fetch_ohlcv_df("BTC/USDT:USDT", "15m", limit=250),
+        client.fetch_ohlcv_df("BTC/USDT:USDT", "1h", limit=250),
+    )
+    ebtc15 = enrich_indicators(btc_15m, drop_live_bar=True)
+    ebtc1h = enrich_indicators(btc_1h, drop_live_bar=True)
+    btc_regime = evaluate_btc_regime(btc_5m, ebtc15, btc_1h=ebtc1h, drop_live_bar=True)
+
+    e1h_map: dict[str, pd.DataFrame] = {}
+    e15_map: dict[str, pd.DataFrame] = {}
+    done = 0
+    lock = asyncio.Lock()
+
+    async def _fetch_pair(pair: PairSnapshot) -> None:
+        nonlocal done
+        try:
+            if pair.symbol == "BTC/USDT:USDT":
+                e15_map[pair.symbol] = ebtc15
+                e1h_map[pair.symbol] = ebtc1h
+                return
+            df15, df1h = await asyncio.gather(
+                client.fetch_ohlcv_df(pair.symbol, "15m", limit=250),
+                client.fetch_ohlcv_df(pair.symbol, "1h", limit=250),
+            )
+            if len(df15) >= 30 and len(df1h) >= 30:
+                e15_map[pair.symbol] = enrich_indicators(df15, drop_live_bar=True)
+                e1h_map[pair.symbol] = enrich_indicators(df1h, drop_live_bar=True)
+        except Exception:
+            pass
+        finally:
+            async with lock:
+                done += 1
+                if progress_cb and (done % 10 == 0 or done == total):
+                    await progress_cb(done, total)
+
+    await asyncio.gather(*(_fetch_pair(p) for p in universe))
+    return compute_rsi_heatmap(e1h_map, e15_map), btc_regime, total
+
+
 async def scan_universe(
     client: BinanceFuturesClient,
     settings: Settings,
     progress_cb: ProgressCallback | None = None,
+    liq_tracker: LiveLiquidationTracker | None = None,
 ) -> UniverseScanOutput:
-    """3-stage async scanner: bulk discovery -> throttled MTF OHLCV -> targeted OI/OB enrichment."""
-    universe = await client.fetch_universe_snapshot(top_n=settings.top_n_pairs)
+    """Fast 3-stage scanner: Stage 1 bulk -> Stage 2a 1h/15m RSI heatmap -> Stage 2b selective 5m -> Stage 3 OI/liq."""
+    universe = await client.fetch_universe_snapshot(
+        top_n=settings.top_n_pairs,
+        min_quote_volume_usdt=settings.min_quote_volume_usdt,
+    )
     total = len(universe)
 
     btc_5m, btc_15m, btc_1h = await asyncio.gather(
@@ -52,77 +245,145 @@ async def scan_universe(
         client.fetch_ohlcv_df("BTC/USDT:USDT", "15m", limit=250),
         client.fetch_ohlcv_df("BTC/USDT:USDT", "1h", limit=250),
     )
-    btc_regime = evaluate_btc_regime(btc_5m, btc_15m, btc_1h=btc_1h, drop_live_bar=True)
+    ebtc5 = enrich_indicators(btc_5m, drop_live_bar=True)
+    ebtc15 = enrich_indicators(btc_15m, drop_live_bar=True)
+    ebtc1h = enrich_indicators(btc_1h, drop_live_bar=True)
+    btc_regime = evaluate_btc_regime(ebtc5, ebtc15, btc_1h=ebtc1h, drop_live_bar=True)
+    session_blocked = _is_5m_session_blocked(btc_5m, settings)
 
-    # Relax score threshold slightly in Stage 2 before OI/OB bonus points are added
-    stage2_settings = settings.model_copy(update={"min_signal_score": max(40, settings.min_signal_score - 12)})
-
+    # Stage 2a: 1h & 15m fetch for all pairs (for RSI heatmap + fast trend & 1h-OI pre-filter)
+    e1h_map: dict[str, pd.DataFrame] = {}
+    e15_map: dict[str, pd.DataFrame] = {}
     done_count = 0
     done_lock = asyncio.Lock()
     market_pulse: list[tuple[float, str]] = []
 
-    async def _eval_stage2(pair: PairSnapshot) -> tuple[PairSnapshot, pd.DataFrame, pd.DataFrame, pd.DataFrame, SetupSignal] | None:
+    async def _fetch_2a(pair: PairSnapshot) -> None:
         nonlocal done_count
         try:
-            if pair.spread_pct > settings.max_spread_pct:
-                return None
+            if pair.spread_pct > settings.max_spread_pct and pair.symbol != "BTC/USDT:USDT":
+                return
             if pair.symbol == "BTC/USDT:USDT":
-                df5, df15, df1h = btc_5m, btc_15m, btc_1h
+                e15_map[pair.symbol] = ebtc15
+                e1h_map[pair.symbol] = ebtc1h
+                return
+            df15, df1h = await asyncio.gather(
+                client.fetch_ohlcv_df(pair.symbol, "15m", limit=250),
+                client.fetch_ohlcv_df(pair.symbol, "1h", limit=250),
+            )
+            if len(df15) >= 30 and len(df1h) >= 30:
+                e15 = enrich_indicators(df15, drop_live_bar=True)
+                e1h = enrich_indicators(df1h, drop_live_bar=True)
+                e15_map[pair.symbol] = e15
+                e1h_map[pair.symbol] = e1h
+                if len(e15) >= 50:
+                    adx15 = float(e15["adx14"].iloc[-1])
+                    rsi1h = float(e1h["rsi14"].iloc[-1])
+                    if pd.notna(adx15) and pd.notna(rsi1h):
+                        heat = adx15 + abs(rsi1h - 50.0) * 0.5
+                        market_pulse.append((heat, f"{pair.symbol} (1s RSI: {rsi1h:.1f} | 15d ADX: {adx15:.1f})"))
+        except Exception:
+            pass
+        finally:
+            async with done_lock:
+                done_count += 1
+                if progress_cb and (done_count % 10 == 0 or done_count == total):
+                    await progress_cb(done_count, total)
+
+    await asyncio.gather(*(_fetch_2a(p) for p in universe))
+    heatmap = compute_rsi_heatmap(e1h_map, e15_map)
+
+    # Stage 2b: Selective 5m fetch ONLY for pre-filtered A/C or 1h D/E/F candidates
+    stage2_settings = settings.model_copy(
+        update={"min_signal_score": max(40, settings.min_signal_score - 18)}
+    )
+    pair_by_sym = {p.symbol: p for p in universe}
+    # (priority_key, pair, e5, e15, e1h)
+    ShortlistItem = tuple[tuple[int, int, float], PairSnapshot, pd.DataFrame, pd.DataFrame, pd.DataFrame]
+
+    async def _eval_2b(sym: str) -> ShortlistItem | None:
+        pair = pair_by_sym.get(sym)
+        if pair is None or pair.spread_pct > settings.max_spread_pct:
+            return None
+        e1h = e1h_map[sym]
+        e15 = e15_map[sym]
+        if len(e1h) < 210 or len(e15) < 210:
+            return None
+        hm_entry = heatmap.get(sym)
+        needs_ac = (not session_blocked) and _needs_5m_ac(pair, e1h, e15, btc_regime, hm_entry, settings)
+        oi_dirs: list[Direction] = has_1h_oi_candidate(e1h, settings)
+        if not needs_ac and not oi_dirs:
+            return None
+
+        try:
+            if sym == "BTC/USDT:USDT":
+                e5 = ebtc5
             else:
-                df5, df15, df1h = await asyncio.gather(
-                    client.fetch_ohlcv_df(pair.symbol, "5m", limit=250),
-                    client.fetch_ohlcv_df(pair.symbol, "15m", limit=250),
-                    client.fetch_ohlcv_df(pair.symbol, "1h", limit=250),
-                )
-            base_deriv = DerivativesSnapshot(funding_rate=pair.funding_rate, spread_pct=pair.spread_pct)
+                df5 = await client.fetch_ohlcv_df(sym, "5m", limit=250)
+                if len(df5) < 215:
+                    return None
+                e5 = enrich_indicators(df5, drop_live_bar=True)
+        except Exception:
+            return None
+
+        spread_mag = abs(hm_entry.spread) if hm_entry is not None else 0.0
+        ac_score = -1
+        if needs_ac:
+            base_deriv = DerivativesSnapshot(
+                funding_rate=pair.funding_rate,
+                spread_pct=pair.spread_pct,
+                rsi_1h_pct=hm_entry.rsi_1h_pct if hm_entry else None,
+                rsi_15m_pct=hm_entry.rsi_15m_pct if hm_entry else None,
+            )
             res = evaluate_symbol_setup(
-                symbol=pair.symbol,
-                df_5m=df5,
-                df_15m=df15,
-                df_1h=df1h,
+                symbol=sym,
+                df_5m=e5,
+                df_15m=e15,
+                df_1h=e1h,
                 live_price=pair.last_price,
                 btc_regime=btc_regime,
                 deriv=base_deriv,
                 settings=stage2_settings,
                 drop_live_bar=True,
+                precomputed=True,
             )
-            if len(df15) >= 210:
-                e15_tmp = enrich_indicators(df15, drop_live_bar=True)
-                adx15 = float(e15_tmp["adx14"].iloc[-1])
-                vwap_d = float(e15_tmp["vwap_dist_atr"].iloc[-1]) if pd.notna(e15_tmp["vwap_dist_atr"].iloc[-1]) else 0.0
-                heat = adx15 + abs(vwap_d) * 5.0
-                market_pulse.append((heat, f"{pair.symbol} (15d ADX: {adx15:.1f} | VWAP sapma: {vwap_d:+.2f}x ATR)"))
             if res.signal is not None:
-                return (pair, df5, df15, df1h, res.signal)
-            return None
-        except Exception:
-            return None
-        finally:
-            async with done_lock:
-                done_count += 1
-                if progress_cb and (done_count % 5 == 0 or done_count == total):
-                    await progress_cb(done_count, total)
+                ac_score = res.signal.score
 
-    stage2_raw = await asyncio.gather(*(_eval_stage2(p) for p in universe))
-    shortlist = [item for item in stage2_raw if item is not None]
-    shortlist.sort(key=lambda x: x[4].score, reverse=True)
-    shortlist = shortlist[:8]
+        if ac_score < 0 and not oi_dirs:
+            return None
+        prio = (1 if ac_score >= 0 else 0, max(ac_score, 78 if oi_dirs else 0), spread_mag)
+        return (prio, pair, e5, e15, e1h)
 
-    async def _enrich_stage3(
-        item: tuple[PairSnapshot, pd.DataFrame, pd.DataFrame, pd.DataFrame, SetupSignal]
-    ) -> tuple[TradePlan | None, str | None]:
-        pair, df5, df15, df1h, _ = item
+    raw_2b = await asyncio.gather(*(_eval_2b(sym) for sym in e1h_map))
+    shortlist = [item for item in raw_2b if item is not None]
+    shortlist.sort(key=lambda x: x[0], reverse=True)
+    shortlist = shortlist[:16]
+
+    # Stage 3: Targeted coin-OI + taker + orderbook + local estimated liquidation map
+    async def _enrich_stage3(item: ShortlistItem) -> tuple[TradePlan | None, str | None]:
+        _, pair, e5, e15, e1h = item
         deriv = await client.fetch_derivatives_context(
             symbol=pair.symbol,
             market_id=pair.market_id,
             funding_rate=pair.funding_rate,
             spread_pct=pair.spread_pct,
         )
-        res = evaluate_symbol_setup(
+        hm_entry = heatmap.get(pair.symbol)
+        if hm_entry is not None:
+            deriv.rsi_1h_pct = hm_entry.rsi_1h_pct
+            deriv.rsi_15m_pct = hm_entry.rsi_15m_pct
+        if liq_tracker is not None:
+            lstats = liq_tracker.get_stats(pair.market_id)
+            if lstats.connected:
+                deriv.liq_long_1h_usd = lstats.long_1h_usd
+                deriv.liq_short_1h_usd = lstats.short_1h_usd
+
+        res = _apply_liq_map_and_evaluate(
             symbol=pair.symbol,
-            df_5m=df5,
-            df_15m=df15,
-            df_1h=df1h,
+            e5=e5,
+            e15=e15,
+            e1h=e1h,
             live_price=pair.last_price,
             btc_regime=btc_regime,
             deriv=deriv,
@@ -146,7 +407,13 @@ async def scan_universe(
         elif err:
             near_misses.append(err)
 
-    plans.sort(key=lambda p: p.score, reverse=True)
+    plans.sort(
+        key=lambda p: (
+            -p.score,
+            -abs((p.rsi_1h_pct if p.rsi_1h_pct is not None else 50.0) - (p.rsi_15m_pct if p.rsi_15m_pct is not None else 50.0)),
+            p.symbol,
+        )
+    )
     if not plans and not near_misses and market_pulse:
         market_pulse.sort(key=lambda x: x[0], reverse=True)
         near_misses = [item[1] for item in market_pulse[:3]]
@@ -155,6 +422,7 @@ async def scan_universe(
         scanned_count=total,
         plans=plans,
         near_misses_tr=near_misses[:5],
+        heatmap=heatmap,
     )
 
 
@@ -162,8 +430,10 @@ async def scan_single_symbol(
     client: BinanceFuturesClient,
     query: str,
     settings: Settings,
+    heatmap: RsiHeatmap | None = None,
+    liq_tracker: LiveLiquidationTracker | None = None,
 ) -> SingleScanOutput:
-    """Deep MTF + derivatives diagnostic scan for a single pair."""
+    """Deep MTF + coin-OI + taker + local liquidation map diagnostic scan for a single pair."""
     await client.connect()
     symbol = client.resolve_symbol(query)
     if not symbol:
@@ -174,16 +444,14 @@ async def scan_single_symbol(
             diagnostics_tr=[f"'{query}' için aktif Binance USDT-M vadeli paritesi bulunamadı."],
         )
 
-    pair_task = client.fetch_pair_snapshot(symbol)
-    btc5_task = client.fetch_ohlcv_df("BTC/USDT:USDT", "5m", limit=250)
-    btc15_task = client.fetch_ohlcv_df("BTC/USDT:USDT", "15m", limit=250)
-    btc1h_task = client.fetch_ohlcv_df("BTC/USDT:USDT", "1h", limit=250)
-    df5_task = client.fetch_ohlcv_df(symbol, "5m", limit=250)
-    df15_task = client.fetch_ohlcv_df(symbol, "15m", limit=250)
-    df1h_task = client.fetch_ohlcv_df(symbol, "1h", limit=250)
-
     pair, btc_5m, btc_15m, btc_1h, df5, df15, df1h = await asyncio.gather(
-        pair_task, btc5_task, btc15_task, btc1h_task, df5_task, df15_task, df1h_task
+        client.fetch_pair_snapshot(symbol),
+        client.fetch_ohlcv_df("BTC/USDT:USDT", "5m", limit=250),
+        client.fetch_ohlcv_df("BTC/USDT:USDT", "15m", limit=250),
+        client.fetch_ohlcv_df("BTC/USDT:USDT", "1h", limit=250),
+        client.fetch_ohlcv_df(symbol, "5m", limit=250),
+        client.fetch_ohlcv_df(symbol, "15m", limit=250),
+        client.fetch_ohlcv_df(symbol, "1h", limit=250),
     )
     btc_regime = evaluate_btc_regime(btc_5m, btc_15m, btc_1h=btc_1h, drop_live_bar=True)
     if pair is None:
@@ -201,11 +469,25 @@ async def scan_single_symbol(
         funding_rate=pair.funding_rate,
         spread_pct=pair.spread_pct,
     )
-    res = evaluate_symbol_setup(
+    if heatmap is not None:
+        hm_entry = heatmap.get(pair.symbol)
+        if hm_entry is not None:
+            deriv.rsi_1h_pct = hm_entry.rsi_1h_pct
+            deriv.rsi_15m_pct = hm_entry.rsi_15m_pct
+    if liq_tracker is not None:
+        lstats = liq_tracker.get_stats(pair.market_id)
+        if lstats.connected:
+            deriv.liq_long_1h_usd = lstats.long_1h_usd
+            deriv.liq_short_1h_usd = lstats.short_1h_usd
+
+    e5 = enrich_indicators(df5, drop_live_bar=True)
+    e15 = enrich_indicators(df15, drop_live_bar=True)
+    e1h = enrich_indicators(df1h, drop_live_bar=True)
+    res = _apply_liq_map_and_evaluate(
         symbol=pair.symbol,
-        df_5m=df5,
-        df_15m=df15,
-        df_1h=df1h,
+        e5=e5,
+        e15=e15,
+        e1h=e1h,
         live_price=pair.last_price,
         btc_regime=btc_regime,
         deriv=deriv,
@@ -218,7 +500,7 @@ async def scan_single_symbol(
             btc_regime=btc_regime,
             plan=None,
             df_5m=df5,
-            diagnostics_tr=res.rejection_reasons_tr or ["Uygun scalp kurulumu bulunamadı."],
+            diagnostics_tr=res.rejection_reasons_tr or ["Uygun kurulum bulunamadı."],
         )
 
     plan, risk_err = build_trade_plan(res.signal, settings, min_notional=pair.min_notional)

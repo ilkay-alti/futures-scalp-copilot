@@ -39,7 +39,17 @@ class TradePlan:
     btc_summary_tr: str = ""
     funding_rate: float = 0.0
     oi_delta_15m_pct: float | None = None
+    oi_delta_1h_pct: float | None = None
+    oi_delta_3h_pct: float | None = None
+    taker_buy_sell_ratio_1h: float | None = None
     orderbook_imbalance: float | None = None
+    rsi_1h_pct: float | None = None
+    rsi_15m_pct: float | None = None
+    liq_trap_price: float | None = None
+    liq_magnet_price: float | None = None
+    liq_long_1h_usd: float | None = None
+    liq_short_1h_usd: float | None = None
+    signal_bar_ts: str = ""
 
 
 def build_trade_plan(
@@ -49,13 +59,19 @@ def build_trade_plan(
 ) -> tuple[TradePlan | None, str | None]:
     """Calculates volatility-calibrated ATR SL, TP1-TP3, -0.35R trail after TP1, and safe leverage."""
     entry = signal.live_price if signal.live_price > 0 else signal.signal_close
-    sig_atr = signal.atr_15m if signal.signal_tf == "15m" else signal.atr_5m
+    sig_atr = signal.atr_1h if signal.signal_tf == "1h" else (signal.atr_15m if signal.signal_tf == "15m" else signal.atr_5m)
     if entry <= 0 or sig_atr <= 0:
         return None, "Geçersiz giriş fiyatı veya ATR"
 
     if signal.setup_type == "EXTREME_REVERSAL":
         sl_dist = 1.8 * signal.atr_15m
         tp1_m, tp2_m, tp3_m = 1.0, 1.5, 2.2
+    elif signal.setup_type in ("CROWDED_SQUEEZE", "LONG_LIQ_FLUSH"):
+        sl_dist = 2.0 * signal.atr_1h
+        tp1_m, tp2_m, tp3_m = 1.2, 1.8, 2.6
+    elif signal.setup_type == "OI_EXPANSION_BREAKOUT":
+        sl_dist = 2.0 * signal.atr_1h
+        tp1_m, tp2_m, tp3_m = 1.2, 2.0, 3.0
     else:
         sl_dist = 2.0 * signal.atr_5m
         tp1_m, tp2_m, tp3_m = 1.2, 2.0, 3.0
@@ -83,10 +99,11 @@ def build_trade_plan(
             None,
             f"Stop mesafesi çok dar (%{sl_pct * 100:.2f} < %{settings.min_sl_pct * 100:.2f}); komisyon/fitil riski yüksek",
         )
-    if sl_pct > settings.max_sl_pct:
+    max_sl = settings.max_sl_pct_1h if signal.signal_tf == "1h" else settings.max_sl_pct
+    if sl_pct > max_sl:
         return (
             None,
-            f"Stop mesafesi çok geniş (%{sl_pct * 100:.2f} > %{settings.max_sl_pct * 100:.2f}); scalp limitini aşıyor",
+            f"Stop mesafesi çok geniş (%{sl_pct * 100:.2f} > %{max_sl * 100:.2f}); limit aşılıyor",
         )
 
     round_trip_cost_pct = 2.0 * settings.taker_fee_pct + settings.slippage_pct
@@ -177,7 +194,17 @@ def build_trade_plan(
             btc_summary_tr=signal.btc_regime.summary_tr,
             funding_rate=signal.deriv.funding_rate,
             oi_delta_15m_pct=signal.deriv.oi_delta_15m_pct,
+            oi_delta_1h_pct=signal.deriv.oi_delta_1h_pct,
+            oi_delta_3h_pct=signal.deriv.oi_delta_3h_pct,
+            taker_buy_sell_ratio_1h=signal.deriv.taker_buy_sell_ratio_1h,
             orderbook_imbalance=signal.deriv.orderbook_imbalance,
+            rsi_1h_pct=signal.deriv.rsi_1h_pct,
+            rsi_15m_pct=signal.deriv.rsi_15m_pct,
+            liq_trap_price=signal.deriv.liq_trap_price,
+            liq_magnet_price=signal.deriv.liq_magnet_price,
+            liq_long_1h_usd=signal.deriv.liq_long_1h_usd,
+            liq_short_1h_usd=signal.deriv.liq_short_1h_usd,
+            signal_bar_ts=signal.signal_bar_ts,
         ),
         None,
     )

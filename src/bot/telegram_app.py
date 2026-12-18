@@ -25,7 +25,8 @@ from telegram.ext import (
     filters,
 )
 
-from src.analysis.scanner import scan_single_symbol, scan_universe
+from src.analysis.market_map import LiveLiquidationTracker, RsiHeatmap
+from src.analysis.scanner import build_market_heatmap, scan_single_symbol, scan_universe
 from src.analysis.scorer import SETUP_NAMES_TR
 from src.bot.chart import render_signal_chart
 from src.config import Settings
@@ -34,7 +35,8 @@ from src.risk.planner import TradePlan
 from src.storage.journal import SignalJournal
 
 BOT_COMMANDS = [
-    BotCommand("scan", "İlk 30 pariteyi tara | Tek coin: /scan BTC"),
+    BotCommand("scan", "İlk 60 pariteyi tara | Tek coin: /scan BTC"),
+    BotCommand("heatmap", "1s/15d RSI ısı haritası ve lider-dip fırsatları"),
     BotCommand("portfoy", "Kasa gidişatı, net PnL ($) ve son işlemler"),
     BotCommand("open", "Açık onaylı pozisyonları ve hedefleri listele"),
     BotCommand("watch", "5d oto-tarama durumu | /watch on veya off"),
@@ -71,15 +73,53 @@ def _fmt_qty(qty: float) -> str:
     return f"{qty:.5f}"
 
 
+def _fmt_tf_tr(tf: str) -> str:
+    return {"5m": "5d", "15m": "15d", "1h": "1s"}.get(tf, tf)
+
+
+def _fmt_usd_compact(val: float) -> str:
+    if val >= 1_000_000:
+        return f"${val / 1_000_000:.2f}M"
+    if val >= 1_000:
+        return f"${val / 1_000:.1f}K"
+    return f"${val:.0f}"
+
+
+def _short_sym(sym: str) -> str:
+    return sym.split(":")[0].replace("/USDT", "")
+
+
 def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str]) -> str:
     dir_emoji = "🟢" if plan.direction == "LONG" else "🔴"
     dir_tr = "LONG (ALIŞ)" if plan.direction == "LONG" else "SHORT (SATIŞ)"
     p = lambda val: price_fmt(plan.symbol, val)
     qty = plan.quantity_coin if plan.quantity_coin > 0 else (plan.notional_usdt / max(1e-9, plan.entry_price))
 
-    oi_txt = f"%{plan.oi_delta_15m_pct:+.2f}" if plan.oi_delta_15m_pct is not None else "Veri yok"
+    oi_parts: list[str] = []
+    if plan.oi_delta_15m_pct is not None and plan.signal_tf != "1h":
+        oi_parts.append(f"15d %{plan.oi_delta_15m_pct:+.2f}")
+    if plan.oi_delta_1h_pct is not None:
+        oi_parts.append(f"1s %{plan.oi_delta_1h_pct:+.2f}")
+    if plan.oi_delta_3h_pct is not None:
+        oi_parts.append(f"3s %{plan.oi_delta_3h_pct:+.2f}")
+    oi_txt = " / ".join(oi_parts) if oi_parts else "Veri yok"
+    tr_txt = f"{plan.taker_buy_sell_ratio_1h:.2f}" if plan.taker_buy_sell_ratio_1h is not None else "-"
     ob_txt = f"{plan.orderbook_imbalance:+.2f}" if plan.orderbook_imbalance is not None else "Veri yok"
     reasons_html = "\n".join(f"• {html.escape(r)}" for r in plan.reasons_tr)
+
+    extra_lines: list[str] = []
+    if plan.rsi_1h_pct is not None and plan.rsi_15m_pct is not None:
+        extra_lines.append(f"🔥 <b>RSI Sırası:</b> 1s %{plan.rsi_1h_pct:.0f} | 15d %{plan.rsi_15m_pct:.0f}")
+    if plan.liq_trap_price is not None:
+        extra_lines.append(f"⚠️ <b>SL Likidasyon Tuzağı:</b> <code>{p(plan.liq_trap_price)}</code>")
+    if plan.liq_magnet_price is not None:
+        extra_lines.append(f"🧲 <b>Tahmini Liq Hedefi:</b> <code>{p(plan.liq_magnet_price)}</code>")
+    if (plan.liq_long_1h_usd or 0.0) + (plan.liq_short_1h_usd or 0.0) > 0:
+        extra_lines.append(
+            f"💥 <b>Son 1s Gerçek Liq:</b> L {_fmt_usd_compact(plan.liq_long_1h_usd or 0.0)} | "
+            f"S {_fmt_usd_compact(plan.liq_short_1h_usd or 0.0)}"
+        )
+    extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
 
     w1, w2, w3 = plan.tp_weights
     tp1_line = (
@@ -95,7 +135,7 @@ def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str
         else ""
     )
 
-    tf_tr = "15d" if plan.signal_tf == "15m" else "5d"
+    tf_tr = _fmt_tf_tr(plan.signal_tf)
     return (
         f"{dir_emoji} <b>{html.escape(plan.symbol)}</b> — <b>{dir_tr}</b> [{tf_tr}]\n"
         f"📌 <b>Kurulum:</b> {html.escape(plan.setup_name_tr)} | <b>Skor:</b> {plan.score}/100\n\n"
@@ -108,7 +148,8 @@ def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str
         f"• Tutar (USDT): <code>{plan.notional_usdt:.1f}</code> | Miktar: <code>{_fmt_qty(qty)}</code>\n"
         f"• Kaldıraç: <code>{plan.recommended_leverage}x</code> (İzole) | Teminat: <code>{plan.margin_usdt:.1f}</code> | Risk: ${plan.risk_usdt:,.2f}\n"
         f"<i>💡 Komisyon tasarrufu için mümkünse Giriş Bölgesinden Limit (Post-Only) kullanın.</i>\n\n"
-        f"📊 <b>Türev Veri:</b> Fonlama %{plan.funding_rate * 100:+.4f} | 15d OI: {oi_txt} | Emir Dengesi: {ob_txt}\n"
+        f"📊 <b>Türev (Coin-OI):</b> Fonlama %{plan.funding_rate * 100:+.4f} | OI: {oi_txt} | Taker: {tr_txt} | Emir: {ob_txt}"
+        f"{extra_block}\n"
         f"🌐 <b>BTC Durumu:</b> {html.escape(plan.btc_summary_tr)}\n\n"
         f"<b>Gerekçe:</b>\n{reasons_html}"
     )
@@ -116,10 +157,13 @@ def format_signal_card_tr(plan: TradePlan, price_fmt: Callable[[str, float], str
 
 def format_signal_card_plain_tr(plan: TradePlan, price_fmt: Callable[[str, float], str]) -> str:
     p = lambda val: price_fmt(plan.symbol, val)
-    oi_txt = f"%{plan.oi_delta_15m_pct:+.2f}" if plan.oi_delta_15m_pct is not None else "Veri yok"
+    oi_txt = f"%{plan.oi_delta_3h_pct:+.2f} (3s)" if plan.oi_delta_3h_pct is not None else (
+        f"%{plan.oi_delta_15m_pct:+.2f} (15d)" if plan.oi_delta_15m_pct is not None else "Veri yok"
+    )
     ob_txt = f"{plan.orderbook_imbalance:+.2f}" if plan.orderbook_imbalance is not None else "Veri yok"
+    tr_txt = f"{plan.taker_buy_sell_ratio_1h:.2f}" if plan.taker_buy_sell_ratio_1h is not None else "-"
     reasons_txt = "\n  - ".join(plan.reasons_tr)
-    tf_tr = "15d" if plan.signal_tf == "15m" else "5d"
+    tf_tr = _fmt_tf_tr(plan.signal_tf)
     w1, w2, w3 = plan.tp_weights
     return (
         f"[{plan.symbol}] YÖN: {plan.direction} [{tf_tr}] | Kurulum: {plan.setup_name_tr} | Skor: {plan.score}/100\n"
@@ -130,7 +174,7 @@ def format_signal_card_plain_tr(plan: TradePlan, price_fmt: Callable[[str, float
         f"  TP3 (%{int(w3*100):2d})    : {p(plan.tp3)} (Net {plan.net_rr_tp3:.2f}R) | Plan: {plan.tp_split_label_tr}\n"
         f"  Güvenli Kaldıraç: {plan.recommended_leverage}x | Pozisyon: ${plan.notional_usdt:,.1f} "
         f"(Teminat: ${plan.margin_usdt:,.1f} | Risk: ${plan.risk_usdt:,.2f})\n"
-        f"  Türev Veri   : Fonlama %{plan.funding_rate * 100:+.4f} | 15d OI: {oi_txt} | Emir Dengesi: {ob_txt}\n"
+        f"  Türev Veri   : Fonlama %{plan.funding_rate * 100:+.4f} | OI: {oi_txt} | Taker: {tr_txt} | Emir Dengesi: {ob_txt}\n"
         f"  BTC Durumu   : {plan.btc_summary_tr}\n"
         f"  Gerekçe:\n  - {reasons_txt}"
     )
@@ -145,10 +189,19 @@ class ScalpTelegramBot:
         self.auto_scan_enabled: bool = settings.auto_scan_enabled
         self._plan_cache: dict[str, tuple[float, TradePlan]] = {}
         self._last_notified: dict[str, float] = {}
+        self._notified_1h_bars: dict[tuple[str, str], str] = {}
+        self._heatmap_cache: tuple[float, RsiHeatmap, str, int] | None = None
+        self.liq_tracker: LiveLiquidationTracker = LiveLiquidationTracker()
         self._known_chats: set[int] = set()
         self._chat_msg_ids: dict[int, set[int]] = {}
         self._tracker_task: asyncio.Task[None] | None = None
         self._autoscan_task: asyncio.Task[None] | None = None
+
+    def _get_fresh_heatmap(self, max_age_sec: float = 300.0) -> RsiHeatmap | None:
+        if self._heatmap_cache is None:
+            return None
+        ts, hm, _, _ = self._heatmap_cache
+        return hm if (time.monotonic() - ts) <= max_age_sec else None
 
     def _remember_msg(self, chat_id: int, msg_id: int) -> None:
         bucket = self._chat_msg_ids.setdefault(chat_id, set())
@@ -215,9 +268,9 @@ class ScalpTelegramBot:
     def _main_reply_keyboard(self) -> ReplyKeyboardMarkup:
         return ReplyKeyboardMarkup(
             [
-                ["🔍 Piyasayı Tara", "💼 Portföy", "📌 Açık İşlemler"],
-                ["📡 Oto-Tarama", "📊 İstatistik", "🧹 Temizle"],
-                ["❓ Komut Rehberi"],
+                ["🔍 Piyasayı Tara", "🔥 RSI Heatmap", "💼 Portföy"],
+                ["📌 Açık İşlemler", "📡 Oto-Tarama", "📊 İstatistik"],
+                ["🧹 Temizle", "❓ Komut Rehberi"],
             ],
             resize_keyboard=True,
         )
@@ -234,8 +287,9 @@ class ScalpTelegramBot:
         msg = (
             "<b>Binance USDT-M Kaldıraçlı Scalp Analiz Botu</b>\n\n"
             "<b>📌 Komutlar ve Kullanım Rehberi:</b>\n"
-            "• <code>/scan</code> — En hacimli ilk 30 pariteyi tarar\n"
+            f"• <code>/scan</code> — En hacimli ilk {self.settings.top_n_pairs} pariteyi tarar (A + 1s OI D/E/F)\n"
             "  <i>Örnek:</i> <code>/scan BTC</code> (tek parite analizi + eleme nedenleri)\n"
+            "• <code>/heatmap</code> — 1s/15d RSI ısı haritası, lider-dip fırsatları ve canlı likidasyonlar\n"
             "• <code>/portfoy</code> — Başlangıç/güncel kasa ($), net kâr/zarar ve son işlemler\n"
             "• <code>/open</code> — Şu an açık onaylı pozisyonları ve TP/SL seviyelerini listeler\n"
             "• <code>/watch</code> — 5 dakikalık otomatik taramayı ve kalan süreyi gösterir\n"
@@ -244,7 +298,7 @@ class ScalpTelegramBot:
             "  <i>Örnek:</i> <code>/risk 100 2.0</code> ($100 kasa, işlem başı %2 risk)\n"
             "• <code>/close</code> — Açık pozisyonu anlık fiyattan manuel kapatır\n"
             "  <i>Örnek:</i> <code>/close 1</code> (#1 numaralı işlemi kapatır)\n"
-            "• <code>/stats</code> — Kurulum bazlı (A/B/C) kazanma oranı ve R istatistiği\n"
+            "• <code>/stats</code> — Kurulum bazlı (A–F) kazanma oranı ve R istatistiği\n"
             "• <code>/clear</code> — Sohbetteki son bot mesajlarını temizler (<code>/temizle</code>)\n"
             "• <code>/help</code> — Bu rehberi ve alt hızlı butonları açar\n\n"
             f"⚙️ <b>Aktif Ayarlar:</b> Kasa <b>${self.settings.account_equity_usdt:,.0f}</b> | "
@@ -265,6 +319,9 @@ class ScalpTelegramBot:
         if txt == "🔍 Piyasayı Tara":
             context.args = []
             await self.cmd_scan(update, context)
+        elif txt == "🔥 RSI Heatmap":
+            context.args = []
+            await self.cmd_heatmap(update, context)
         elif txt == "💼 Portföy":
             await self.cmd_portfolio(update, context)
         elif txt == "📌 Açık İşlemler":
@@ -308,6 +365,61 @@ class ScalpTelegramBot:
             reply_markup=self._main_reply_keyboard(),
         )
         self._remember_msg(chat_id, notice.message_id)
+
+    async def cmd_heatmap(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update) or not update.effective_message:
+            return
+        force = bool(context.args and context.args[0].lower() in ("yenile", "refresh", "force"))
+        cached = None if force else self._heatmap_cache
+        if cached is not None and (time.monotonic() - cached[0]) <= 180.0:
+            _, hm, btc_sum, total = cached
+            status_msg = None
+        else:
+            if self.scan_lock.locked():
+                await update.effective_message.reply_text("⏳ Halihazırda bir tarama sürüyor, birazdan tekrar deneyin.")
+                return
+            status_msg = await update.effective_message.reply_text(
+                f"🔥 İlk {self.settings.top_n_pairs} parite için 1s/15d RSI ısı haritası hazırlanıyor..."
+            )
+            async with self.scan_lock:
+                hm, btc_reg, total = await build_market_heatmap(self.client, self.settings)
+            btc_sum = btc_reg.summary_tr
+            self._heatmap_cache = (time.monotonic(), hm, btc_sum, total)
+
+        longs, shorts = hm.leader_pullbacks(
+            self.settings.rsi_heatmap_1h_min_pct,
+            self.settings.rsi_heatmap_15m_max_pct,
+            limit=5,
+        )
+        fmt_row = lambda e: f"<code>{_short_sym(e.symbol):7s}</code> 1s:{e.rsi_1h:4.1f}(%{e.rsi_1h_pct:2.0f}) | 15d:{e.rsi_15m:4.1f}(%{e.rsi_15m_pct:2.0f})"
+        hot_txt = "\n".join(fmt_row(e) for e in hm.hottest(6)) or "—"
+        cold_txt = "\n".join(fmt_row(e) for e in hm.coldest(6)) or "—"
+        l_txt = "\n".join(f"• {fmt_row(e)}" for e in longs) or "• Yok"
+        s_txt = "\n".join(f"• {fmt_row(e)}" for e in shorts) or "• Yok"
+
+        liq_block = ""
+        if self.settings.enable_liq_stream and self.liq_tracker.connected:
+            top_liqs = self.liq_tracker.top_liquidated(window_sec=3600, n=5)
+            if top_liqs:
+                rows = "\n".join(
+                    f"• <code>{mid.replace('USDT', ''):7s}</code> L:{_fmt_usd_compact(lu)} | S:{_fmt_usd_compact(su)}"
+                    for mid, lu, su in top_liqs
+                )
+                liq_block = f"\n\n💥 <b>Son 1s Gerçek Likidasyonlar (Top 5):</b>\n{rows}"
+
+        text = (
+            f"🔥 <b>RSI Isı Haritası</b> ({hm.total_pairs}/{total} parite)\n"
+            f"🌐 <b>BTC:</b> {html.escape(btc_sum)}\n\n"
+            f"🟢 <b>1s Lider + 15d Dip (LONG Adayları):</b>\n{l_txt}\n\n"
+            f"🔴 <b>1s Zayıf + 15d Tepki (SHORT Adayları):</b>\n{s_txt}\n\n"
+            f"🌡️ <b>En Sıcak 6 (1s RSI):</b>\n{hot_txt}\n\n"
+            f"❄️ <b>En Soğuk 6 (1s RSI):</b>\n{cold_txt}"
+            f"{liq_block}"
+        )
+        if status_msg is not None:
+            await status_msg.edit_text(text, parse_mode=ParseMode.HTML)
+        else:
+            await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
 
     async def cmd_watch(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.effective_message:
@@ -375,7 +487,13 @@ class ScalpTelegramBot:
                 parse_mode=ParseMode.HTML,
             )
             async with self.scan_lock:
-                res = await scan_single_symbol(self.client, query, self.settings)
+                res = await scan_single_symbol(
+                    self.client,
+                    query,
+                    self.settings,
+                    heatmap=self._get_fresh_heatmap(),
+                    liq_tracker=self.liq_tracker if self.settings.enable_liq_stream else None,
+                )
 
             if res.plan is None:
                 reasons = "\n".join(f"• {html.escape(r)}" for r in res.diagnostics_tr)
@@ -411,7 +529,19 @@ class ScalpTelegramBot:
                 pass
 
         async with self.scan_lock:
-            output = await scan_universe(self.client, self.settings, progress_cb=_progress)
+            output = await scan_universe(
+                self.client,
+                self.settings,
+                progress_cb=_progress,
+                liq_tracker=self.liq_tracker if self.settings.enable_liq_stream else None,
+            )
+        if output.heatmap is not None and output.heatmap.total_pairs > 0:
+            self._heatmap_cache = (
+                time.monotonic(),
+                output.heatmap,
+                output.btc_regime.summary_tr,
+                output.scanned_count,
+            )
 
         header = (
             f"📡 <b>Tarama Tamamlandı</b> ({output.scanned_count} parite)\n"
@@ -558,7 +688,13 @@ class ScalpTelegramBot:
         action, arg = data.split(":", 1)
 
         if action == "refresh":
-            res = await scan_single_symbol(self.client, arg, self.settings)
+            res = await scan_single_symbol(
+                self.client,
+                arg,
+                self.settings,
+                heatmap=self._get_fresh_heatmap(),
+                liq_tracker=self.liq_tracker if self.settings.enable_liq_stream else None,
+            )
             if res.plan is None:
                 reasons = ", ".join(res.diagnostics_tr)
                 await cq.edit_message_text(
@@ -644,7 +780,7 @@ class ScalpTelegramBot:
 
         if action == "chart":
             tf = plan.signal_tf
-            tf_tr = "15d" if tf == "15m" else "5d"
+            tf_tr = _fmt_tf_tr(tf)
             df_chart = await self.client.fetch_ohlcv_df(plan.symbol, tf, limit=120)
             buf = render_signal_chart(df_chart, plan)
             if cq.message:
@@ -697,7 +833,18 @@ class ScalpTelegramBot:
                     continue
 
                 async with self.scan_lock:
-                    output = await scan_universe(self.client, self.settings)
+                    output = await scan_universe(
+                        self.client,
+                        self.settings,
+                        liq_tracker=self.liq_tracker if self.settings.enable_liq_stream else None,
+                    )
+                if output.heatmap is not None and output.heatmap.total_pairs > 0:
+                    self._heatmap_cache = (
+                        time.monotonic(),
+                        output.heatmap,
+                        output.btc_regime.summary_tr,
+                        output.scanned_count,
+                    )
 
                 if not output.plans:
                     continue
@@ -716,13 +863,22 @@ class ScalpTelegramBot:
                 for plan in output.plans:
                     if sent >= self.settings.auto_scan_max_alerts_per_cycle:
                         break
-                    last_ts = self._last_notified.get(plan.symbol, 0.0)
-                    if now_mono - last_ts < cooldown_sec:
-                        continue
-                    if self.journal.has_recent_signal(plan.symbol, minutes=self.settings.auto_scan_cooldown_min):
-                        continue
+                    if plan.signal_tf == "1h" and plan.signal_bar_ts:
+                        bar_key = (plan.symbol, plan.setup_type)
+                        if self._notified_1h_bars.get(bar_key) == plan.signal_bar_ts:
+                            continue
+                        if self.journal.has_recent_signal(plan.symbol, minutes=60):
+                            continue
+                    else:
+                        last_ts = self._last_notified.get(plan.symbol, 0.0)
+                        if now_mono - last_ts < cooldown_sec:
+                            continue
+                        if self.journal.has_recent_signal(plan.symbol, minutes=self.settings.auto_scan_cooldown_min):
+                            continue
 
                     self._last_notified[plan.symbol] = now_mono
+                    if plan.signal_tf == "1h" and plan.signal_bar_ts:
+                        self._notified_1h_bars[(plan.symbol, plan.setup_type)] = plan.signal_bar_ts
                     key = self._cache_plan(plan)
                     card = format_signal_card_tr(plan, self.client.format_price)
                     text = f"🔔 <b>OTOMATİK SCALP SİNYALİ</b>{loss_warn}\n\n{card}"
@@ -750,10 +906,13 @@ class ScalpTelegramBot:
             await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
         except Exception:
             pass
+        if self.settings.enable_liq_stream:
+            self.liq_tracker.start()
         self._tracker_task = asyncio.create_task(self._tracker_loop(app))
         self._autoscan_task = asyncio.create_task(self._auto_scan_loop(app))
 
     async def _post_shutdown(self, app: Application) -> None:
+        await self.liq_tracker.stop()
         for task in (self._tracker_task, self._autoscan_task):
             if task:
                 task.cancel()
@@ -774,6 +933,7 @@ class ScalpTelegramBot:
         app.add_handler(CommandHandler("start", self.cmd_start))
         app.add_handler(CommandHandler("help", self.cmd_help))
         app.add_handler(CommandHandler("scan", self.cmd_scan))
+        app.add_handler(CommandHandler(["heatmap", "isi"], self.cmd_heatmap))
         app.add_handler(CommandHandler("watch", self.cmd_watch))
         app.add_handler(CommandHandler(["portfoy", "portfolio"], self.cmd_portfolio))
         app.add_handler(CommandHandler("stats", self.cmd_stats))

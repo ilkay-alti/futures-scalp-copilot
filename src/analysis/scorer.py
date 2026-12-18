@@ -9,13 +9,26 @@ from src.analysis.indicators import enrich_indicators
 from src.config import Settings
 
 Direction = Literal["LONG", "SHORT"]
-SetupType = Literal["TREND_PULLBACK", "EXTREME_REVERSAL", "MOMENTUM_BREAKOUT"]
-SignalTimeframe = Literal["5m", "15m"]
+SetupType = Literal[
+    "TREND_PULLBACK",
+    "EXTREME_REVERSAL",
+    "MOMENTUM_BREAKOUT",
+    "CROWDED_SQUEEZE",
+    "LONG_LIQ_FLUSH",
+    "OI_EXPANSION_BREAKOUT",
+]
+SignalTimeframe = Literal["5m", "15m", "1h"]
+
+TREND_SETUPS_5M: frozenset[str] = frozenset({"TREND_PULLBACK", "MOMENTUM_BREAKOUT"})
+OI_SETUPS_1H: frozenset[str] = frozenset({"CROWDED_SQUEEZE", "LONG_LIQ_FLUSH", "OI_EXPANSION_BREAKOUT"})
 
 SETUP_NAMES_TR: dict[SetupType, str] = {
     "TREND_PULLBACK": "Güçlü Trend Geri Çekilmesi (5d)",
     "EXTREME_REVERSAL": "Aşırı Uzama Dönüşü (15d)",
     "MOMENTUM_BREAKOUT": "Momentum Kırılımı (5d)",
+    "CROWDED_SQUEEZE": "Sıkışmış Pozisyon Dönüşü (1s)",
+    "LONG_LIQ_FLUSH": "Long Likidasyon Tepkisi (1s)",
+    "OI_EXPANSION_BREAKOUT": "OI Destekli Kırılım (1s)",
 }
 
 
@@ -35,7 +48,15 @@ class DerivativesSnapshot:
     spread_pct: float = 0.0
     oi_delta_15m_pct: float | None = None
     oi_delta_1h_pct: float | None = None
+    oi_delta_3h_pct: float | None = None
+    taker_buy_sell_ratio_1h: float | None = None
     orderbook_imbalance: float | None = None
+    rsi_1h_pct: float | None = None
+    rsi_15m_pct: float | None = None
+    liq_trap_price: float | None = None
+    liq_magnet_price: float | None = None
+    liq_long_1h_usd: float | None = None
+    liq_short_1h_usd: float | None = None
 
 
 @dataclass
@@ -60,6 +81,8 @@ class SetupSignal:
     deriv: DerivativesSnapshot
     btc_regime: BtcRegime
     reasons_tr: list[str] = field(default_factory=list)
+    atr_1h: float = 0.0
+    signal_bar_ts: str = ""
 
 
 @dataclass
@@ -268,6 +291,131 @@ def _check_momentum_breakout(
     return True, base_score, reasons
 
 
+def has_1h_oi_candidate(e1h: pd.DataFrame, settings: Settings) -> list[Direction]:
+    """Fast OHLCV-only 1h pre-filter for Setups D/E/F before fetching OI/taker endpoints."""
+    if len(e1h) < 26:
+        return []
+    row = e1h.iloc[-1]
+    cl = float(row["close"])
+    op = float(row["open"])
+    rsi = float(row["rsi14"]) if pd.notna(row["rsi14"]) else 50.0
+    vr = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 0.0
+    if cl <= 0:
+        return []
+
+    dirs: list[Direction] = []
+    if settings.enable_setup_d_crowded_squeeze:
+        if rsi <= 34.0 and cl > op:
+            dirs.append("LONG")
+        elif rsi >= 66.0 and cl < op:
+            dirs.append("SHORT")
+    if settings.enable_setup_e_long_liq_flush:
+        prev3 = float(e1h["close"].iloc[-4])
+        if prev3 > 0 and ((cl - prev3) / prev3) * 100.0 <= -2.5 and vr >= 1.4:
+            if "LONG" not in dirs:
+                dirs.append("LONG")
+    if settings.enable_setup_f_oi_breakout and vr >= 1.6:
+        sw_hi = float(e1h["high"].iloc[-25:-1].max())
+        sw_lo = float(e1h["low"].iloc[-25:-1].min())
+        if cl > sw_hi and "LONG" not in dirs:
+            dirs.append("LONG")
+        elif cl < sw_lo and "SHORT" not in dirs:
+            dirs.append("SHORT")
+    return dirs
+
+
+def _check_crowded_squeeze(
+    direction: Direction,
+    e1h: pd.DataFrame,
+    deriv: DerivativesSnapshot,
+) -> tuple[bool, int, list[str]]:
+    """Setup D (1h): RSI extreme + rising coin-OI (>=+2.5%) + reversal candle + taker confirmation."""
+    oi3 = deriv.oi_delta_3h_pct
+    tr = deriv.taker_buy_sell_ratio_1h
+    if oi3 is None or oi3 < 2.5 or tr is None or e1h.empty:
+        return False, 0, []
+    row = e1h.iloc[-1]
+    rsi = float(row["rsi14"]) if pd.notna(row["rsi14"]) else 50.0
+    cl = float(row["close"])
+    op = float(row["open"])
+    if direction == "LONG":
+        if not (rsi <= 34.0 and cl > op and tr > 1.05):
+            return False, 0, []
+        side_txt = "satım bölgesinde sıkışan short'lara karşı"
+    else:
+        if not (rsi >= 66.0 and cl < op and tr < 0.95):
+            return False, 0, []
+        side_txt = "alım bölgesinde sıkışan long'lara karşı"
+
+    base_score = min(45, 40 + int(max(0.0, oi3 - 2.5)))
+    reasons = [
+        f"1s RSI ({rsi:.1f}) aşırı {side_txt} dönüş mumu kapandı",
+        f"3s coin-bazlı OI yükseldi (+%{oi3:.2f}) ve Taker oranı onayladı ({tr:.2f})",
+    ]
+    return True, base_score, reasons
+
+
+def _check_long_liq_flush(
+    direction: Direction,
+    e1h: pd.DataFrame,
+    deriv: DerivativesSnapshot,
+) -> tuple[bool, int, list[str]]:
+    """Setup E (1h, LONG-only): sharp drop + coin-OI flush (<=-2.5%) + elevated volume."""
+    oi3 = deriv.oi_delta_3h_pct
+    if direction != "LONG" or oi3 is None or oi3 > -2.5 or len(e1h) < 4:
+        return False, 0, []
+    row = e1h.iloc[-1]
+    cl = float(row["close"])
+    prev3 = float(e1h["close"].iloc[-4])
+    vr = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 0.0
+    if prev3 <= 0 or vr < 1.4:
+        return False, 0, []
+    ret3 = ((cl - prev3) / prev3) * 100.0
+    if ret3 > -2.5:
+        return False, 0, []
+
+    base_score = min(45, 42 + int(max(0.0, abs(oi3) - 2.5)))
+    reasons = [
+        f"3s içinde sert düşüş (%{ret3:.2f}) ile coin-bazlı OI temizlendi (%{oi3:.2f})",
+        f"Yüksek tasfiye hacmi ({vr:.2f}x) sonrası long-likidasyon tepki kurulumu",
+    ]
+    return True, base_score, reasons
+
+
+def _check_oi_expansion_breakout(
+    direction: Direction,
+    e1h: pd.DataFrame,
+    deriv: DerivativesSnapshot,
+) -> tuple[bool, int, list[str]]:
+    """Setup F (1h): 24h swing breakout backed by fresh coin-OI (>=+1.5%) & aggressive taker flow."""
+    oi1 = deriv.oi_delta_1h_pct
+    tr = deriv.taker_buy_sell_ratio_1h
+    if oi1 is None or oi1 < 1.5 or tr is None or len(e1h) < 26:
+        return False, 0, []
+    row = e1h.iloc[-1]
+    cl = float(row["close"])
+    vr = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 0.0
+    if vr < 1.6:
+        return False, 0, []
+    sw_hi = float(e1h["high"].iloc[-25:-1].max())
+    sw_lo = float(e1h["low"].iloc[-25:-1].min())
+    if direction == "LONG":
+        if not (cl > sw_hi and tr >= 1.10):
+            return False, 0, []
+        lvl_txt = "24s zirve"
+    else:
+        if not (cl < sw_lo and tr <= 0.909):
+            return False, 0, []
+        lvl_txt = "24s dip"
+
+    base_score = min(45, 42 + int(max(0.0, oi1 - 1.5)))
+    reasons = [
+        f"{lvl_txt} kırılımı taze coin-bazlı OI girişiyle desteklendi (+%{oi1:.2f})",
+        f"Yüksek kırılım hacmi ({vr:.2f}x) ve agresif Taker akışı ({tr:.2f})",
+    ]
+    return True, base_score, reasons
+
+
 def _score_confluence(
     direction: Direction,
     setup_type: SetupType,
@@ -276,8 +424,9 @@ def _score_confluence(
     deriv: DerivativesSnapshot,
     btc_regime: BtcRegime,
     is_btc: bool,
+    settings: Settings | None = None,
 ) -> tuple[int, list[str]]:
-    """Combines structure (45) + momentum/volume (20) + derivatives (20) + BTC alignment (15)."""
+    """Combines structure (45) + momentum/volume (20) + derivatives/heatmap (20) + BTC (15) - liq trap."""
     reasons: list[str] = []
     score = min(45, base_structure_score)
 
@@ -291,14 +440,30 @@ def _score_confluence(
         mom_pts += 4
     score += min(20, mom_pts)
 
-    # Derivatives / Orderbook (max 20)
+    # Derivatives / Orderbook / Taker / Heatmap (max 20)
     deriv_pts = 8
-    if deriv.oi_delta_15m_pct is not None:
+    if setup_type == "TREND_PULLBACK" and deriv.oi_delta_3h_pct is not None:
+        if deriv.oi_delta_3h_pct < 0:
+            deriv_pts += 3
+            reasons.append(f"3s coin-OI hafif temizlenmiş (%{deriv.oi_delta_3h_pct:.2f})")
+    elif deriv.oi_delta_15m_pct is not None and setup_type not in OI_SETUPS_1H:
         if deriv.oi_delta_15m_pct > 0.3:
             deriv_pts += 6
             reasons.append(f"Açık Pozisyon (OI) 15d artıyor (+%{deriv.oi_delta_15m_pct:.2f})")
         elif deriv.oi_delta_15m_pct < -0.5:
             deriv_pts -= 3
+
+    if setup_type in ("CROWDED_SQUEEZE", "OI_EXPANSION_BREAKOUT", "LONG_LIQ_FLUSH"):
+        deriv_pts += 6
+
+    if deriv.taker_buy_sell_ratio_1h is not None and setup_type not in ("CROWDED_SQUEEZE", "OI_EXPANSION_BREAKOUT"):
+        tr = deriv.taker_buy_sell_ratio_1h
+        if (direction == "LONG" and tr >= 1.05) or (direction == "SHORT" and tr <= 0.95):
+            deriv_pts += 4
+            reasons.append(f"1s Taker akışı {direction} yönlü ({tr:.2f})")
+        elif (direction == "LONG" and tr <= 0.85) or (direction == "SHORT" and tr >= 1.18):
+            deriv_pts -= 3
+
     if deriv.orderbook_imbalance is not None:
         ob = deriv.orderbook_imbalance
         if (direction == "LONG" and ob > 0.12) or (direction == "SHORT" and ob < -0.12):
@@ -306,6 +471,15 @@ def _score_confluence(
             reasons.append(f"Emir defteri {direction} yönlü baskın ({ob:+.2f})")
         elif (direction == "LONG" and ob < -0.25) or (direction == "SHORT" and ob > 0.25):
             deriv_pts -= 4
+
+    if (
+        setup_type in TREND_SETUPS_5M
+        and deriv.rsi_1h_pct is not None
+        and deriv.rsi_15m_pct is not None
+    ):
+        deriv_pts += 4
+        reasons.append(f"RSI Isı Haritası uyumlu (1s sıra %{deriv.rsi_1h_pct:.0f} | 15d sıra %{deriv.rsi_15m_pct:.0f})")
+
     if abs(deriv.funding_rate) <= 0.0002:
         deriv_pts += 2
     score += max(0, min(20, deriv_pts))
@@ -313,19 +487,32 @@ def _score_confluence(
     # BTC Alignment (max 15)
     if is_btc:
         btc_pts = 12
-    elif setup_type == "EXTREME_REVERSAL":
+    elif setup_type in ("EXTREME_REVERSAL", "CROWDED_SQUEEZE", "LONG_LIQ_FLUSH"):
         btc_pts = 10
+        if setup_type == "LONG_LIQ_FLUSH" and btc_regime.shock == "DUMP":
+            reasons.append("Dikkat: BTC kısa vadeli düşüş şoku altında")
     elif (direction == "LONG" and btc_regime.bias == "BULLISH") or (
         direction == "SHORT" and btc_regime.bias == "BEARISH"
     ):
         btc_pts = 15
         reasons.append("BTC 15d rejimi yönü destekliyor")
     elif btc_regime.bias == "NEUTRAL":
-        btc_pts = 8
+        btc_pts = 10 if setup_type == "OI_EXPANSION_BREAKOUT" else 8
     else:
-        btc_pts = 3
+        btc_pts = 6 if setup_type == "OI_EXPANSION_BREAKOUT" else 3
         reasons.append("Dikkat: BTC 15d eğilimi ters yönde")
     score += btc_pts
+
+    if (
+        settings is not None
+        and settings.enable_liq_trap_penalty
+        and deriv.liq_trap_price is not None
+    ):
+        score -= settings.liq_trap_penalty_pts
+        reasons.insert(
+            0,
+            f"⚠️ SL yakınında yoğun tahmini likidasyon kümesi (stop-avı riski, -{settings.liq_trap_penalty_pts} puan)",
+        )
 
     return max(0, min(100, score)), reasons
 
@@ -377,83 +564,125 @@ def evaluate_symbol_setup(
             rejection_reasons_tr=[f"Bid/Ask makası çok geniş (%{deriv.spread_pct * 100:.3f} > %{settings.max_spread_pct * 100:.3f})"],
         )
 
+    session_block_reason: str | None = None
     if isinstance(e5.index, pd.DatetimeIndex):
         last_ts = e5.index[-1]
         utc_ts = last_ts.tz_convert("UTC") if last_ts.tz is not None else last_ts.tz_localize("UTC")
         close_hour = (utc_ts + pd.Timedelta(minutes=5)).hour
         if settings.block_vwap_reset_hours and close_hour in (0, 1):
-            return ScanResult(
-                symbol=symbol,
-                signal=None,
-                rejection_reasons_tr=["VWAP günlük sıfırlama saati (00:00–01:59 UTC / 03:00–04:59 TR)"],
+            session_block_reason = "VWAP günlük sıfırlama saati (00:00–01:59 UTC / 03:00–04:59 TR)"
+        elif settings.enable_session_filter and not (settings.session_start_utc <= close_hour <= settings.session_end_utc):
+            session_block_reason = (
+                f"Aktif yüksek likidite seansı dışı ({settings.session_start_utc:02d}:00–{settings.session_end_utc:02d}:59 UTC)"
             )
-        if settings.enable_session_filter and not (settings.session_start_utc <= close_hour <= settings.session_end_utc):
-            return ScanResult(
-                symbol=symbol,
-                signal=None,
-                rejection_reasons_tr=[
-                    f"Aktif yüksek likidite seansı dışı ({settings.session_start_utc:02d}:00–{settings.session_end_utc:02d}:59 UTC)"
-                ],
-            )
+
+    any_1h_oi_enabled = (
+        settings.enable_setup_d_crowded_squeeze
+        or settings.enable_setup_e_long_liq_flush
+        or settings.enable_setup_f_oi_breakout
+    )
+    if session_block_reason and not (any_1h_oi_enabled and (deriv.oi_delta_3h_pct is not None or deriv.oi_delta_1h_pct is not None)):
+        return ScanResult(symbol=symbol, signal=None, rejection_reasons_tr=[session_block_reason])
 
     row5 = e5.iloc[-1]
     row15 = e15.iloc[-1]
     row1h = e1h.iloc[-1]
     atr5 = float(row5["atr14"])
     atr15 = float(row15["atr14"])
+    atr1h = float(row1h["atr14"]) if pd.notna(row1h["atr14"]) else 0.0
 
     if atr5 <= 0 or atr15 <= 0 or float(row5["close"]) <= 0 or float(row15["close"]) <= 0:
         return ScanResult(symbol=symbol, signal=None, rejection_reasons_tr=["Geçersiz ATR veya fiyat verisi"])
+
+    if session_block_reason:
+        rejections.append(session_block_reason)
 
     is_btc = symbol == "BTC/USDT:USDT"
     best_signal: SetupSignal | None = None
 
     for direction in ("LONG", "SHORT"):
         dir_lit: Direction = direction
-        vetoed = False
 
+        btc_shock_blocks = False
         if not is_btc:
             if dir_lit == "LONG" and btc_regime.shock == "DUMP":
                 rejections.append("LONG: BTC sert düşüş şoku nedeniyle engellendi")
-                vetoed = True
-            if dir_lit == "SHORT" and btc_regime.shock == "PUMP":
+                btc_shock_blocks = True
+            elif dir_lit == "SHORT" and btc_regime.shock == "PUMP":
                 rejections.append("SHORT: BTC sert yükseliş şoku nedeniyle engellendi")
-                vetoed = True
+                btc_shock_blocks = True
 
         if dir_lit == "LONG" and deriv.funding_rate > 0.0005:
             rejections.append(f"LONG: Fonlama oranı aşırı pozitif (%{deriv.funding_rate * 100:.3f})")
-            vetoed = True
+            continue
         if dir_lit == "SHORT" and deriv.funding_rate < -0.0005:
             rejections.append(f"SHORT: Fonlama oranı aşırı negatif (%{deriv.funding_rate * 100:.3f})")
-            vetoed = True
-
-        if vetoed:
             continue
 
         matched: list[tuple[SetupType, SignalTimeframe, int, list[str]]] = []
-        ok_a, pts_a, reasons_a = _check_trend_pullback(dir_lit, row5, row15, row1h)
-        if ok_a:
-            matched.append(("TREND_PULLBACK", "5m", pts_a, reasons_a))
-        if settings.enable_setup_b_reversal:
-            ok_b, pts_b, reasons_b = _check_extreme_reversal(dir_lit, e15, row1h)
-            if ok_b:
-                matched.append(("EXTREME_REVERSAL", "15m", pts_b, reasons_b))
-        ok_c, pts_c, reasons_c = _check_momentum_breakout(dir_lit, row5, row15, row1h, settings)
-        if ok_c:
-            matched.append(("MOMENTUM_BREAKOUT", "5m", pts_c, reasons_c))
+        if not session_block_reason and not btc_shock_blocks:
+            ok_a, pts_a, reasons_a = _check_trend_pullback(dir_lit, row5, row15, row1h)
+            if ok_a:
+                matched.append(("TREND_PULLBACK", "5m", pts_a, reasons_a))
+            if settings.enable_setup_b_reversal:
+                ok_b, pts_b, reasons_b = _check_extreme_reversal(dir_lit, e15, row1h)
+                if ok_b:
+                    matched.append(("EXTREME_REVERSAL", "15m", pts_b, reasons_b))
+            if settings.enable_setup_c_breakout:
+                ok_c, pts_c, reasons_c = _check_momentum_breakout(dir_lit, row5, row15, row1h, settings)
+                if ok_c:
+                    matched.append(("MOMENTUM_BREAKOUT", "5m", pts_c, reasons_c))
+
+        if atr1h > 0:
+            if settings.enable_setup_d_crowded_squeeze and not btc_shock_blocks:
+                ok_d, pts_d, reasons_d = _check_crowded_squeeze(dir_lit, e1h, deriv)
+                if ok_d:
+                    matched.append(("CROWDED_SQUEEZE", "1h", pts_d, reasons_d))
+            if settings.enable_setup_e_long_liq_flush:
+                ok_e, pts_e, reasons_e = _check_long_liq_flush(dir_lit, e1h, deriv)
+                if ok_e:
+                    matched.append(("LONG_LIQ_FLUSH", "1h", pts_e, reasons_e))
+            if settings.enable_setup_f_oi_breakout and not btc_shock_blocks:
+                ok_f, pts_f, reasons_f = _check_oi_expansion_breakout(dir_lit, e1h, deriv)
+                if ok_f:
+                    matched.append(("OI_EXPANSION_BREAKOUT", "1h", pts_f, reasons_f))
 
         if not matched:
-            rejections.append(f"{dir_lit}: Trend Geri Çekilmesi veya Momentum Kırılımı koşulları oluşmadı")
+            if not btc_shock_blocks and not session_block_reason:
+                rejections.append(f"{dir_lit}: Aktif kurulum koşulları oluşmadı")
             continue
 
-        # Enforce BTC 1h macro trend alignment on trend setups (TREND_PULLBACK & MOMENTUM_BREAKOUT)
-        if settings.require_btc_1h_trend:
+        # Cross-sectional RSI Heatmap filter for 5m trend setups (1h leader + 15m dip)
+        if (
+            settings.enable_rsi_heatmap_filter
+            and deriv.rsi_1h_pct is not None
+            and deriv.rsi_15m_pct is not None
+            and any(m[0] in TREND_SETUPS_5M for m in matched)
+        ):
+            hm_ok = (
+                (deriv.rsi_1h_pct >= settings.rsi_heatmap_1h_min_pct and deriv.rsi_15m_pct <= settings.rsi_heatmap_15m_max_pct)
+                if dir_lit == "LONG"
+                else (
+                    deriv.rsi_1h_pct <= (100.0 - settings.rsi_heatmap_1h_min_pct)
+                    and deriv.rsi_15m_pct >= (100.0 - settings.rsi_heatmap_15m_max_pct)
+                )
+            )
+            if not hm_ok:
+                rejections.append(
+                    f"{dir_lit}: RSI Isı Haritası uyumsuz (1s sıra %{deriv.rsi_1h_pct:.0f}, 15d sıra %{deriv.rsi_15m_pct:.0f})"
+                )
+                matched = [m for m in matched if m[0] not in TREND_SETUPS_5M]
+                if not matched:
+                    continue
+
+        # Enforce BTC 1h macro trend alignment on 5m trend setups (TREND_PULLBACK & MOMENTUM_BREAKOUT)
+        if settings.require_btc_1h_trend and any(m[0] in TREND_SETUPS_5M for m in matched):
             btc_macro_ok = (
                 (dir_lit == "LONG" and btc_regime.macro_1h_bias == "BULLISH")
                 or (dir_lit == "SHORT" and btc_regime.macro_1h_bias == "BEARISH")
             )
             if not btc_macro_ok:
-                non_trend = [m for m in matched if m[0] == "EXTREME_REVERSAL"]
+                non_trend = [m for m in matched if m[0] not in TREND_SETUPS_5M]
                 if not non_trend:
                     rejections.append(
                         f"{dir_lit}: BTC 1s makro trendi ({btc_regime.macro_1h_bias}) yönü desteklemiyor"
@@ -461,64 +690,73 @@ def evaluate_symbol_setup(
                     continue
                 matched = non_trend
 
-        # Veto counter-BTC trend setups on altcoins when BTC 15m bias is strongly opposite
-        if not is_btc and (
-            (dir_lit == "LONG" and btc_regime.bias == "BEARISH")
-            or (dir_lit == "SHORT" and btc_regime.bias == "BULLISH")
+        # Veto counter-BTC 5m trend setups on altcoins when BTC 15m bias is strongly opposite
+        if (
+            not is_btc
+            and any(m[0] in TREND_SETUPS_5M for m in matched)
+            and (
+                (dir_lit == "LONG" and btc_regime.bias == "BEARISH")
+                or (dir_lit == "SHORT" and btc_regime.bias == "BULLISH")
+            )
         ):
-            non_trend = [m for m in matched if m[0] == "EXTREME_REVERSAL"]
+            non_trend = [m for m in matched if m[0] not in TREND_SETUPS_5M]
             if not non_trend:
                 rejections.append(f"{dir_lit}: BTC 15d eğilimi ters yönde (Trend kurulumu engellendi)")
                 continue
             matched = non_trend
 
         matched.sort(key=lambda x: x[2], reverse=True)
-        setup_type, sig_tf, base_pts, setup_reasons = matched[0]
-        sig_row = row15 if sig_tf == "15m" else row5
-        sig_close = float(sig_row["close"])
-        sig_atr = atr15 if sig_tf == "15m" else atr5
-        vol_for_score = float(sig_row["vol_ratio"])
+        for setup_type, sig_tf, base_pts, setup_reasons in matched:
+            sig_row = row1h if sig_tf == "1h" else (row15 if sig_tf == "15m" else row5)
+            sig_close = float(sig_row["close"])
+            sig_atr = atr1h if sig_tf == "1h" else (atr15 if sig_tf == "15m" else atr5)
+            if sig_atr <= 0 or sig_close <= 0:
+                continue
+            vol_for_score = float(sig_row["vol_ratio"]) if pd.notna(sig_row["vol_ratio"]) else 1.0
 
-        if drop_live_bar:
-            drift_err = _check_directional_drift(dir_lit, sig_close, live_price, sig_atr)
-            if drift_err:
-                rejections.append(drift_err)
+            if drop_live_bar:
+                drift_err = _check_directional_drift(dir_lit, sig_close, live_price, sig_atr)
+                if drift_err:
+                    rejections.append(drift_err)
+                    continue
+
+            total_score, extra_reasons = _score_confluence(
+                dir_lit, setup_type, base_pts, vol_for_score, deriv, btc_regime, is_btc, settings=settings
+            )
+
+            if total_score < settings.min_signal_score:
+                rejections.append(
+                    f"{dir_lit} ({SETUP_NAMES_TR[setup_type]}): Skor yetersiz ({total_score}/{settings.min_signal_score})"
+                )
                 continue
 
-        total_score, extra_reasons = _score_confluence(
-            dir_lit, setup_type, base_pts, vol_for_score, deriv, btc_regime, is_btc
-        )
-
-        if total_score < settings.min_signal_score:
-            rejections.append(
-                f"{dir_lit} ({SETUP_NAMES_TR[setup_type]}): Skor yetersiz ({total_score}/{settings.min_signal_score})"
+            recent_5 = e5.iloc[-5:]
+            bar_ts_str = str(sig_row.name) if sig_row.name is not None else ""
+            candidate = SetupSignal(
+                symbol=symbol,
+                direction=dir_lit,
+                setup_type=setup_type,
+                setup_name_tr=SETUP_NAMES_TR[setup_type],
+                signal_tf=sig_tf,
+                score=total_score,
+                signal_close=sig_close,
+                live_price=live_price,
+                atr_5m=atr5,
+                atr_15m=atr15,
+                atr_1h=atr1h,
+                signal_bar_low=float(sig_row["low"]),
+                signal_bar_high=float(sig_row["high"]),
+                recent_5_low=float(recent_5["low"].min()),
+                recent_5_high=float(recent_5["high"].max()),
+                rsi14_5m=float(row5["rsi14"]),
+                adx14_15m=float(row15["adx14"]),
+                vol_ratio_5m=float(row5["vol_ratio"]),
+                deriv=deriv,
+                btc_regime=btc_regime,
+                reasons_tr=setup_reasons + extra_reasons,
+                signal_bar_ts=bar_ts_str,
             )
-            continue
-
-        recent_5 = e5.iloc[-5:]
-        candidate = SetupSignal(
-            symbol=symbol,
-            direction=dir_lit,
-            setup_type=setup_type,
-            setup_name_tr=SETUP_NAMES_TR[setup_type],
-            signal_tf=sig_tf,
-            score=total_score,
-            signal_close=sig_close,
-            live_price=live_price,
-            atr_5m=atr5,
-            atr_15m=atr15,
-            signal_bar_low=float(sig_row["low"]),
-            signal_bar_high=float(sig_row["high"]),
-            recent_5_low=float(recent_5["low"].min()),
-            recent_5_high=float(recent_5["high"].max()),
-            rsi14_5m=float(row5["rsi14"]),
-            adx14_15m=float(row15["adx14"]),
-            vol_ratio_5m=float(row5["vol_ratio"]),
-            deriv=deriv,
-            btc_regime=btc_regime,
-            reasons_tr=setup_reasons + extra_reasons,
-        )
-        if best_signal is None or candidate.score > best_signal.score:
-            best_signal = candidate
+            if best_signal is None or candidate.score > best_signal.score:
+                best_signal = candidate
 
     return ScanResult(symbol=symbol, signal=best_signal, rejection_reasons_tr=rejections if best_signal is None else [])

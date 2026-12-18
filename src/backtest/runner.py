@@ -25,6 +25,12 @@ SETUP_ALIAS_MAP = {
     "EXTREME_REVERSAL": "EXTREME_REVERSAL",
     "C": "MOMENTUM_BREAKOUT",
     "MOMENTUM_BREAKOUT": "MOMENTUM_BREAKOUT",
+    "D": "CROWDED_SQUEEZE",
+    "CROWDED_SQUEEZE": "CROWDED_SQUEEZE",
+    "E": "LONG_LIQ_FLUSH",
+    "LONG_LIQ_FLUSH": "LONG_LIQ_FLUSH",
+    "F": "OI_EXPANSION_BREAKOUT",
+    "OI_EXPANSION_BREAKOUT": "OI_EXPANSION_BREAKOUT",
 }
 
 
@@ -83,6 +89,9 @@ def run_backtest_on_dfs(
     setup_filter: str = "all",
     min_notional: float = 5.0,
     btc_1h: pd.DataFrame | None = None,
+    rsi_1h_pct_series: pd.Series | None = None,
+    rsi_15m_pct_series: pd.Series | None = None,
+    enable_liq_map: bool = False,
 ) -> BacktestReport:
     """Runs fast zero-lookahead historical replay on preloaded 5m/15m/1h DataFrames."""
     e5 = enrich_indicators(df_5m, drop_live_bar=False)
@@ -125,7 +134,14 @@ def run_backtest_on_dfs(
 
     trades: list[BacktestTrade] = []
     expiry_bars = max(12, int(settings.signal_expiry_hours * 12))
-    deriv = DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002)
+    r1h_pct_arr = (
+        rsi_1h_pct_series.reindex(e1h.index).to_numpy(dtype=float) if rsi_1h_pct_series is not None else None
+    )
+    r15_pct_arr = (
+        rsi_15m_pct_series.reindex(e15.index).to_numpy(dtype=float) if rsi_15m_pct_series is not None else None
+    )
+    if enable_liq_map:
+        from src.analysis.market_map import estimate_liquidation_map
 
     n = len(e5)
     half_idx = n // 2
@@ -162,6 +178,24 @@ def run_backtest_on_dfs(
         win15 = e15.iloc[max(0, idx15 - 210) : idx15 + 1]
         win1h = e1h.iloc[max(0, idx1h - 210) : idx1h + 1]
         entry_close = float(cl5[i])
+        rp1h = float(r1h_pct_arr[idx1h]) if r1h_pct_arr is not None and not np.isnan(r1h_pct_arr[idx1h]) else None
+        rp15 = float(r15_pct_arr[idx15]) if r15_pct_arr is not None and not np.isnan(r15_pct_arr[idx15]) else None
+        trap_price: float | None = None
+        if enable_liq_map:
+            atr5_cur = float(win5["atr14"].iloc[-1])
+            if atr5_cur > 0:
+                lmap = estimate_liquidation_map(win1h, entry_close, lookback=72)
+                guess_dir = "LONG" if float(win15["close"].iloc[-1]) >= float(win15["ema50"].iloc[-1]) else "SHORT"
+                tz = lmap.nearest_trap(guess_dir, entry_close, 2.0 * atr5_cur)
+                if tz is not None:
+                    trap_price = tz.price
+        deriv = DerivativesSnapshot(
+            funding_rate=0.0,
+            spread_pct=0.0002,
+            rsi_1h_pct=rp1h,
+            rsi_15m_pct=rp15,
+            liq_trap_price=trap_price,
+        )
 
         scan = evaluate_symbol_setup(
             symbol=symbol,
@@ -343,7 +377,7 @@ def simulate_portfolio_equity(
 ) -> dict[str, Any]:
     """Chronologically simulates exit-time compounding USDT portfolio enforcing open/correlation caps."""
     all_trades = [t for r in reports for t in r.trades]
-    all_trades.sort(key=lambda t: t.entry_time)
+    all_trades.sort(key=lambda t: (t.entry_time, -t.score, t.symbol))
 
     equity = initial_equity
     peak = initial_equity

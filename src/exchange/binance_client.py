@@ -51,7 +51,7 @@ class PairSnapshot:
 class BinanceFuturesClient:
     """Async Binance USDT-M perpetual futures market data client."""
 
-    def __init__(self, cache_ttl_sec: int = 30, max_concurrency: int = 8) -> None:
+    def __init__(self, cache_ttl_sec: int = 30, max_concurrency: int = 10) -> None:
         self.exchange = ccxt.binanceusdm(
             {
                 "enableRateLimit": True,
@@ -132,7 +132,11 @@ class BinanceFuturesClient:
                 return sym
         return None
 
-    async def fetch_universe_snapshot(self, top_n: int = 30) -> list[PairSnapshot]:
+    async def fetch_universe_snapshot(
+        self,
+        top_n: int = 60,
+        min_quote_volume_usdt: float = 0.0,
+    ) -> list[PairSnapshot]:
         """Stage 1 bulk discovery using 3 REST calls."""
         await self.connect()
 
@@ -196,6 +200,8 @@ class BinanceFuturesClient:
             )
             if sym == "BTC/USDT:USDT":
                 btc_snapshot = snap
+            if quote_vol < min_quote_volume_usdt and sym != "BTC/USDT:USDT":
+                continue
             candidates.append(snap)
 
         candidates.sort(key=lambda x: x.quote_volume, reverse=True)
@@ -310,13 +316,15 @@ class BinanceFuturesClient:
         funding_rate: float,
         spread_pct: float,
     ) -> DerivativesSnapshot:
-        """Stage 3 targeted OI delta & orderbook imbalance for shortlisted pairs."""
+        """Stage 3 targeted coin-denominated OI delta, taker ratio & orderbook imbalance."""
         await self.connect()
         oi_15m: float | None = None
         oi_1h: float | None = None
+        oi_3h: float | None = None
+        taker_ratio_1h: float | None = None
         ob_imb: float | None = None
 
-        async def _get_oi() -> None:
+        async def _get_oi_5m() -> None:
             nonlocal oi_15m, oi_1h
             try:
                 async with self._semaphore:
@@ -324,12 +332,49 @@ class BinanceFuturesClient:
                         {"symbol": market_id, "period": "5m", "limit": 13}
                     )
                 if isinstance(hist, list) and len(hist) >= 4:
-                    vals = [float(item.get("sumOpenInterestValue") or item.get("sumOpenInterest") or 0.0) for item in hist]
+                    vals = [
+                        float(item.get("sumOpenInterest") or item.get("sumOpenInterestValue") or 0.0)
+                        for item in hist
+                    ]
                     latest = vals[-1]
                     if latest > 0 and vals[-4] > 0:
                         oi_15m = ((latest - vals[-4]) / vals[-4]) * 100.0
-                    if latest > 0 and len(vals) >= 13 and vals[0] > 0:
+                    if latest > 0 and len(vals) >= 13 and vals[0] > 0 and oi_1h is None:
                         oi_1h = ((latest - vals[0]) / vals[0]) * 100.0
+            except Exception:
+                pass
+
+        async def _get_oi_1h() -> None:
+            nonlocal oi_1h, oi_3h
+            try:
+                async with self._semaphore:
+                    hist = await self.exchange.fapiDataGetOpenInterestHist(
+                        {"symbol": market_id, "period": "1h", "limit": 5}
+                    )
+                if isinstance(hist, list) and len(hist) >= 2:
+                    vals = [
+                        float(item.get("sumOpenInterest") or item.get("sumOpenInterestValue") or 0.0)
+                        for item in hist
+                    ]
+                    latest = vals[-1]
+                    if latest > 0 and vals[-2] > 0:
+                        oi_1h = ((latest - vals[-2]) / vals[-2]) * 100.0
+                    if latest > 0 and len(vals) >= 4 and vals[-4] > 0:
+                        oi_3h = ((latest - vals[-4]) / vals[-4]) * 100.0
+            except Exception:
+                pass
+
+        async def _get_taker_1h() -> None:
+            nonlocal taker_ratio_1h
+            try:
+                async with self._semaphore:
+                    rows = await self.exchange.fapiDataGetTakerlongshortRatio(
+                        {"symbol": market_id, "period": "1h", "limit": 2}
+                    )
+                if isinstance(rows, list) and rows:
+                    val = float(rows[-1].get("buySellRatio") or 0.0)
+                    if val > 0:
+                        taker_ratio_1h = val
             except Exception:
                 pass
 
@@ -346,12 +391,14 @@ class BinanceFuturesClient:
             except Exception:
                 pass
 
-        await asyncio.gather(_get_oi(), _get_ob())
+        await asyncio.gather(_get_oi_5m(), _get_oi_1h(), _get_taker_1h(), _get_ob())
         return DerivativesSnapshot(
             funding_rate=funding_rate,
             spread_pct=spread_pct,
             oi_delta_15m_pct=oi_15m,
             oi_delta_1h_pct=oi_1h,
+            oi_delta_3h_pct=oi_3h,
+            taker_buy_sell_ratio_1h=taker_ratio_1h,
             orderbook_imbalance=ob_imb,
         )
 

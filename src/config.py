@@ -8,7 +8,8 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_allowed_user_ids: str = ""
 
-    top_n_pairs: int = 30
+    top_n_pairs: int = 60
+    min_quote_volume_usdt: float = 20_000_000.0
     account_equity_usdt: float = 1000.0
     risk_per_trade_pct: float = 1.0
     max_leverage: int = 20
@@ -18,12 +19,14 @@ class Settings(BaseSettings):
 
     min_sl_pct: float = 0.0065
     max_sl_pct: float = 0.035
+    max_sl_pct_1h: float = 0.065
     min_net_rr_tp2: float = 1.25
     max_fee_to_sl_ratio: float = 0.30
     max_spread_pct: float = 0.0005
     min_adx_15m: float = 20.0
     min_signal_score: int = 72
     signal_expiry_hours: int = 12
+    signal_expiry_hours_1h: int = 24
 
     db_path: str = "data/signals.db"
     ohlcv_cache_ttl_sec: int = 30
@@ -36,6 +39,16 @@ class Settings(BaseSettings):
     daily_loss_limit_r: float = 3.0
 
     enable_setup_b_reversal: bool = False
+    enable_setup_c_breakout: bool = False
+    enable_setup_d_crowded_squeeze: bool = True
+    enable_setup_e_long_liq_flush: bool = True
+    enable_setup_f_oi_breakout: bool = True
+    enable_rsi_heatmap_filter: bool = True
+    rsi_heatmap_1h_min_pct: float = 60.0
+    rsi_heatmap_15m_max_pct: float = 55.0
+    enable_liq_trap_penalty: bool = False
+    liq_trap_penalty_pts: int = 15
+    enable_liq_stream: bool = True
     require_btc_1h_trend: bool = True
     block_vwap_reset_hours: bool = True
     enable_session_filter: bool = True

@@ -29,11 +29,30 @@ def render_signal_chart(df: pd.DataFrame, plan: TradePlan) -> BytesIO:
         mpf.make_addplot(plot_df["vwap"], color="#f59e0b", width=1.2, linestyle="--"),
     ]
 
+    line_prices = [plan.stop_loss, plan.entry_price, plan.tp1, plan.tp2, plan.tp3]
+    line_colors = ["#ef4444", "#e5e7eb", "#22c55e", "#10b981", "#059669"]
+    line_styles = ["-", "--", ":", ":", "-."]
+    line_widths = [1.4, 1.2, 1.1, 1.2, 1.2]
+    extra_labels: list[tuple[str, float, str]] = []
+    if plan.entry_price > 0:
+        if plan.liq_trap_price and 0.85 * plan.entry_price <= plan.liq_trap_price <= 1.15 * plan.entry_price:
+            line_prices.append(plan.liq_trap_price)
+            line_colors.append("#e879f9")
+            line_styles.append("--")
+            line_widths.append(1.1)
+            extra_labels.append(("Liq Tuzak", plan.liq_trap_price, "#e879f9"))
+        if plan.liq_magnet_price and 0.85 * plan.entry_price <= plan.liq_magnet_price <= 1.15 * plan.entry_price:
+            line_prices.append(plan.liq_magnet_price)
+            line_colors.append("#22d3ee")
+            line_styles.append(":")
+            line_widths.append(1.1)
+            extra_labels.append(("Liq Hedef", plan.liq_magnet_price, "#22d3ee"))
+
     hlines = dict(
-        hlines=[plan.stop_loss, plan.entry_price, plan.tp1, plan.tp2, plan.tp3],
-        colors=["#ef4444", "#e5e7eb", "#22c55e", "#10b981", "#059669"],
-        linestyle=["-", "--", ":", ":", "-."],
-        linewidths=[1.4, 1.2, 1.1, 1.2, 1.2],
+        hlines=line_prices,
+        colors=line_colors,
+        linestyle=line_styles,
+        linewidths=line_widths,
     )
 
     style = mpf.make_mpf_style(
@@ -42,7 +61,7 @@ def render_signal_chart(df: pd.DataFrame, plan: TradePlan) -> BytesIO:
     )
 
     direction_tr = "LONG (AL)" if plan.direction == "LONG" else "SHORT (SAT)"
-    tf_tr = "15d" if plan.signal_tf == "15m" else "5d"
+    tf_tr = {"5m": "5d", "15m": "15d", "1h": "1s"}.get(plan.signal_tf, plan.signal_tf)
     title = f"{plan.symbol} | {tf_tr} | {direction_tr} | Skor: {plan.score}/100"
 
     buf = BytesIO()
@@ -69,7 +88,7 @@ def render_signal_chart(df: pd.DataFrame, plan: TradePlan) -> BytesIO:
         ("TP1", plan.tp1, "#22c55e"),
         ("TP2", plan.tp2, "#10b981"),
         ("TP3", plan.tp3, "#059669"),
-    ]
+    ] + extra_labels
     for label, price, color in levels:
         ax_main.text(
             x_pos + 0.4,

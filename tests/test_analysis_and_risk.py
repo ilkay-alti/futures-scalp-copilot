@@ -64,6 +64,7 @@ def test_setup_a_trend_pullback_long_and_risk_plan() -> None:
     settings = Settings(
         min_signal_score=55,
         min_net_rr_tp2=1.25,
+        enable_setup_c_breakout=True,
         enable_session_filter=False,
         block_vwap_reset_hours=False,
     )
@@ -183,6 +184,7 @@ def test_setup_c_momentum_breakout_5m() -> None:
     settings = Settings(
         min_signal_score=55,
         min_net_rr_tp2=1.25,
+        enable_setup_c_breakout=True,
         enable_session_filter=False,
         block_vwap_reset_hours=False,
     )
@@ -450,10 +452,11 @@ def test_session_vwap_reset_and_1h_setup_c_and_setup_b_toggle() -> None:
         live_price=don_hi + 0.12,
         btc_regime=_neutral_btc(),
         deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
-        settings=Settings(min_signal_score=55, enable_session_filter=False, block_vwap_reset_hours=False),
+        settings=Settings(min_signal_score=55, enable_setup_c_breakout=True, enable_session_filter=False, block_vwap_reset_hours=False),
         drop_live_bar=True,
     )
     assert res_c.signal is None
 
-    # 4. Setup B disabled by default
+    # 4. Setup B and Setup C disabled by default
     assert Settings().enable_setup_b_reversal is False
+    assert Settings().enable_setup_c_breakout is False
