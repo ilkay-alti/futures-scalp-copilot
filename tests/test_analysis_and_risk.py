@@ -120,8 +120,22 @@ def test_setup_a_trend_pullback_long_and_risk_plan() -> None:
     assert plan.recommended_leverage <= max(1, int(1.0 / (plan.sl_pct * 2.2)))
     assert plan.quantity_coin > 0
 
-    from src.bot.telegram_app import _binance_futures_url, format_signal_card_tr
-    assert _binance_futures_url("BTC/USDT:USDT") == "https://www.binance.com/tr/futures/BTCUSDT"
+    from src.bot.telegram_app import (
+        _binance_futures_url,
+        _format_tv_pinescript,
+        _mexc_futures_url,
+        _okx_futures_url,
+        _tradingview_url,
+        format_signal_card_tr,
+    )
+    assert _binance_futures_url("BTC/USDT:USDT") == "https://app.binance.com/en/futures/BTCUSDT"
+    assert _okx_futures_url("BTC/USDT:USDT") == "https://www.okx.com/trade-swap/btc-usdt-swap"
+    assert _okx_futures_url("1000PEPE/USDT:USDT") == "https://www.okx.com/trade-swap/pepe-usdt-swap"
+    assert _mexc_futures_url("BTC/USDT:USDT") == "https://www.mexc.com/futures/BTC_USDT"
+    assert _mexc_futures_url("1000SHIB/USDT:USDT") == "https://www.mexc.com/futures/SHIB_USDT"
+    assert _tradingview_url("BTC/USDT:USDT", "1h") == "https://www.tradingview.com/chart/?symbol=BINANCE:BTCUSDT.P&interval=60"
+    pine = _format_tv_pinescript(plan, lambda _s, v: f"{v:.2f}")
+    assert "//@version=5" in pine and "hline(" in pine and "fill(e, sl" in pine
     card_html = format_signal_card_tr(plan, lambda _s, v: f"{v:.2f}")
     assert "Hızlı Emir Bileti" in card_html
 

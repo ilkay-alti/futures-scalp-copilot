@@ -66,10 +66,57 @@ STATUS_LABELS_TR = {
 }
 
 
+def _base_asset(symbol: str) -> str:
+    return symbol.split(":")[0].split("/")[0].upper()
+
+
+def _strip_k_prefix(base: str) -> str:
+    for prefix in ("1000000", "1000"):
+        if base.startswith(prefix) and len(base) - len(prefix) >= 2:
+            return base[len(prefix) :]
+    return base
+
+
 def _binance_futures_url(symbol: str) -> str:
-    """Converts CCXT perp symbol like 'BTC/USDT:USDT' to Binance Futures URL."""
+    """Official Binance Universal Link domain (opens Binance mobile app when installed, web fallback)."""
     pair = symbol.split(":")[0].replace("/", "").upper()
-    return f"https://www.binance.com/tr/futures/{pair}"
+    return f"https://app.binance.com/en/futures/{pair}"
+
+
+def _okx_futures_url(symbol: str) -> str:
+    base = _strip_k_prefix(_base_asset(symbol)).lower()
+    return f"https://www.okx.com/trade-swap/{base}-usdt-swap"
+
+
+def _mexc_futures_url(symbol: str) -> str:
+    base = _strip_k_prefix(_base_asset(symbol)).upper()
+    return f"https://www.mexc.com/futures/{base}_USDT"
+
+
+def _tradingview_url(symbol: str, signal_tf: str = "5m") -> str:
+    pair = symbol.split(":")[0].replace("/", "").upper()
+    interval = {"5m": "5", "15m": "15", "1h": "60"}.get(signal_tf, "5")
+    return f"https://www.tradingview.com/chart/?symbol=BINANCE:{pair}.P&interval={interval}"
+
+
+def _format_tv_pinescript(plan: TradePlan, price_fmt: Callable[[str, float], str]) -> str:
+    pair = plan.symbol.split(":")[0].replace("/", "").upper()
+    p = lambda v: price_fmt(plan.symbol, v)
+    w1, _, w3 = plan.tp_weights
+    lines = [
+        "//@version=5",
+        f'indicator("{pair} {plan.direction} ({plan.signal_tf})", overlay=true)',
+        f'e = hline({p(plan.entry_price)}, "Giris", color.gray, hline.style_dashed)',
+        f'sl = hline({p(plan.stop_loss)}, "SL", color.red, hline.style_solid, 2)',
+    ]
+    if w1 > 0:
+        lines.append(f'hline({p(plan.tp1)}, "TP1", color.lime, hline.style_dotted)')
+    lines.append(f't2 = hline({p(plan.tp2)}, "TP2", color.green, hline.style_solid, 2)')
+    if w3 > 0:
+        lines.append(f'hline({p(plan.tp3)}, "TP3", color.teal, hline.style_dotted)')
+    lines.append("fill(e, sl, color.new(color.red, 86))")
+    lines.append("fill(e, t2, color.new(color.green, 88))")
+    return "\n".join(lines)
 
 
 def _fmt_qty(qty: float) -> str:
@@ -403,7 +450,22 @@ class ScalpTelegramBot:
         self._plan_cache[key] = (now, plan)
         return key
 
-    def _plan_keyboard(self, plan_key: str, symbol: str) -> InlineKeyboardMarkup:
+    @staticmethod
+    def _exchange_link_rows(plan_key: str, symbol: str, signal_tf: str) -> list[list[InlineKeyboardButton]]:
+        return [
+            [
+                InlineKeyboardButton("🟡 Binance", url=_binance_futures_url(symbol)),
+                InlineKeyboardButton("⚪ OKX", url=_okx_futures_url(symbol)),
+                InlineKeyboardButton("🔵 MEXC", url=_mexc_futures_url(symbol)),
+            ],
+            [
+                InlineKeyboardButton("📈 TradingView", url=_tradingview_url(symbol, signal_tf)),
+                InlineKeyboardButton("📊 Grafik", callback_data=f"chart:{plan_key}"),
+                InlineKeyboardButton("📐 TV Kodu", callback_data=f"pine:{plan_key}"),
+            ],
+        ]
+
+    def _plan_keyboard(self, plan_key: str, symbol: str, signal_tf: str = "5m") -> InlineKeyboardMarkup:
         if self._demo_ready():
             action_row = [
                 InlineKeyboardButton("✅ Demo'da Aç", callback_data=f"approve:{plan_key}"),
@@ -416,26 +478,25 @@ class ScalpTelegramBot:
                 InlineKeyboardButton("❌ Reddet", callback_data=f"reject:{plan_key}"),
             ]
         return InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("⚡ Binance'te Aç", url=_binance_futures_url(symbol))],
+            self._exchange_link_rows(plan_key, symbol, signal_tf)
+            + [
                 action_row,
-                [
-                    InlineKeyboardButton("📊 Grafik", callback_data=f"chart:{plan_key}"),
-                    InlineKeyboardButton("🔄 Yenile", callback_data=f"refresh:{symbol}"),
-                ],
+                [InlineKeyboardButton("🔄 Yenile", callback_data=f"refresh:{symbol}")],
             ]
         )
 
-    def _approved_keyboard(self, plan_key: str, sig_id: int, symbol: str, is_demo: bool = False) -> InlineKeyboardMarkup:
+    def _approved_keyboard(
+        self,
+        plan_key: str,
+        sig_id: int,
+        symbol: str,
+        is_demo: bool = False,
+        signal_tf: str = "5m",
+    ) -> InlineKeyboardMarkup:
         close_lbl = "🛑 Demo Pozisyonu Kapat" if is_demo else "🛑 Pozisyonu Kapat"
         return InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("⚡ Binance'te Aç", url=_binance_futures_url(symbol))],
-                [
-                    InlineKeyboardButton("📊 Grafik", callback_data=f"chart:{plan_key}"),
-                    InlineKeyboardButton(close_lbl, callback_data=f"close:{sig_id}"),
-                ],
-            ]
+            self._exchange_link_rows(plan_key, symbol, signal_tf)
+            + [[InlineKeyboardButton(close_lbl, callback_data=f"close:{sig_id}")]]
         )
 
     def _main_reply_keyboard(self) -> ReplyKeyboardMarkup:
@@ -862,7 +923,7 @@ class ScalpTelegramBot:
             await status_msg.edit_text(
                 text,
                 parse_mode=ParseMode.HTML,
-                reply_markup=self._plan_keyboard(key, res.plan.symbol),
+                reply_markup=self._plan_keyboard(key, res.plan.symbol, res.plan.signal_tf),
             )
             return
 
@@ -919,7 +980,7 @@ class ScalpTelegramBot:
                 update.effective_message,
                 card,
                 parse_mode=ParseMode.HTML,
-                reply_markup=self._plan_keyboard(key, plan.symbol),
+                reply_markup=self._plan_keyboard(key, plan.symbol, plan.signal_tf),
             )
 
     async def cmd_portfolio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1099,7 +1160,7 @@ class ScalpTelegramBot:
                 await cq.edit_message_text(
                     format_signal_card_tr(res.plan, self.client.format_price, self.client.format_amount),
                     parse_mode=ParseMode.HTML,
-                    reply_markup=self._plan_keyboard(key, res.plan.symbol),
+                    reply_markup=self._plan_keyboard(key, res.plan.symbol, res.plan.signal_tf),
                 )
             except Exception as exc:
                 if "not modified" not in str(exc).lower():
@@ -1167,7 +1228,7 @@ class ScalpTelegramBot:
                     await cq.edit_message_text(
                         f"{card}\n\n{rc_txt}",
                         parse_mode=ParseMode.HTML,
-                        reply_markup=self._approved_keyboard(arg, sig_id, plan.symbol, is_demo=True),
+                        reply_markup=self._approved_keyboard(arg, sig_id, plan.symbol, is_demo=True, signal_tf=plan.signal_tf),
                     )
                 except Exception as exc:
                     if "not modified" not in str(exc).lower():
@@ -1199,7 +1260,7 @@ class ScalpTelegramBot:
                     await cq.edit_message_text(
                         f"{card}\n\n✅ <b>ONAYLANDI (#{sig_id})</b> — Portföye eklendi, TP/SL otomatik takip ediliyor.{warn}",
                         parse_mode=ParseMode.HTML,
-                        reply_markup=self._approved_keyboard(arg, sig_id, plan.symbol),
+                        reply_markup=self._approved_keyboard(arg, sig_id, plan.symbol, signal_tf=plan.signal_tf),
                     )
                 except Exception as exc:
                     if "not modified" not in str(exc).lower():
@@ -1226,6 +1287,18 @@ class ScalpTelegramBot:
                     if "not modified" not in str(exc).lower():
                         _log(f"Red mesajı güncellenemedi: {exc}")
                 return
+
+        if action == "pine":
+            code = _format_tv_pinescript(plan, self.client.format_price)
+            if cq.message:
+                await self._reply(
+                    cq.message,
+                    f"📐 <b>{html.escape(plan.symbol)} TradingView Pine Script v5</b>\n"
+                    f"<i>TradingView → Pine Editor'e yapıştırıp 'Add to chart' tıklayın (Giriş/SL/TP çizilir):</i>\n"
+                    f"<pre><code>{html.escape(code)}</code></pre>",
+                    parse_mode=ParseMode.HTML,
+                )
+            return
 
         if action == "chart":
             try:
@@ -1442,14 +1515,14 @@ class ScalpTelegramBot:
                     key = self._cache_plan(plan)
                     card = format_signal_card_tr(plan, self.client.format_price, self.client.format_amount)
                     text = f"🔔 <b>OTOMATİK SCALP SİNYALİ</b>{loss_warn}\n\n{card}"
-                    kb = self._plan_keyboard(key, plan.symbol)
+                    kb = self._plan_keyboard(key, plan.symbol, plan.signal_tf)
                     if self._demo_ready(require_auto=True):
                         async with self._action_lock:
                             d_id, d_rc, d_err = await self._execute_demo_entry(plan)
                         if d_id is not None and d_rc is not None:
                             open_symbols.add(plan.symbol)
                             text = f"{card}\n\n{self._format_demo_receipt_tr(d_id, d_rc, auto=True)}"
-                            kb = self._approved_keyboard(key, d_id, plan.symbol, is_demo=True)
+                            kb = self._approved_keyboard(key, d_id, plan.symbol, is_demo=True, signal_tf=plan.signal_tf)
                             _log(f"Oto-demo açıldı: #{d_id} {plan.symbol} {plan.direction} qty={d_rc.filled_qty} @ {d_rc.avg_price}")
                         else:
                             text += f"\n\nℹ️ <i>Demo oto-emir atlandı: {html.escape(d_err)}</i>"
