@@ -378,21 +378,100 @@ class ScalpTelegramBot:
             return f"🟡 MANUEL ({conn})"
         return "⚪ KAPALI"
 
+    def _demo_budget_state(self) -> dict[str, Any]:
+        """Computes demo-isolated effective equity, 30% reserve floor, deployed margin, and open stop risk."""
+        base_eq = max(1.0, float(self.settings.account_equity_usdt))
+        reserve_pct = min(0.80, max(0.0, float(self.settings.margin_reserve_pct)))
+        reserve_floor = base_eq * reserve_pct
+        closed_demo_usdt = 0.0
+        with self.journal._connect() as conn:
+            for row in conn.execute(
+                "SELECT realized_usdt, meta_json FROM signals WHERE decision = 'APPROVED' AND closed_at IS NOT NULL"
+            ).fetchall():
+                try:
+                    m = json.loads(row["meta_json"] or "{}")
+                except Exception:
+                    m = {}
+                if m.get("demo"):
+                    closed_demo_usdt += float(row["realized_usdt"] or 0.0)
+        eff_eq = max(0.0, base_eq + closed_demo_usdt)
+        deployable_margin = max(0.0, eff_eq - reserve_floor)
+
+        demo_open = [r for r in self.journal.get_open_signals() if self.journal.get_signal_meta(r).get("demo")]
+        used_margin = 0.0
+        open_risk_usdt = 0.0
+        for r in demo_open:
+            m = self.journal.get_signal_meta(r)
+            lev = max(1, int(r.get("leverage") or 1))
+            if m.get("demo_margin_usdt") is not None:
+                used_margin += float(m["demo_margin_usdt"])
+            else:
+                entry = float(r.get("entry") or 0.0)
+                qty = float(m.get("demo_filled_qty") or m.get("demo_init_qty") or 0.0)
+                if entry > 0 and qty > 0:
+                    used_margin += (entry * qty) / lev
+                else:
+                    sl = float(r.get("sl") or 0.0)
+                    slp = abs(entry - sl) / entry if entry > 0 else 0.02
+                    used_margin += (float(r.get("risk_usdt") or 1.0) / max(0.0065, slp)) / lev
+            if r.get("status") not in ("BE_TRAIL", "TP2_BE"):
+                open_risk_usdt += float(r.get("risk_usdt") or 0.0)
+
+        return {
+            "base_eq": base_eq,
+            "eff_eq": eff_eq,
+            "reserve_pct": reserve_pct,
+            "reserve_floor": reserve_floor,
+            "deployable_margin": deployable_margin,
+            "used_margin": used_margin,
+            "open_risk_usdt": open_risk_usdt,
+            "demo_open": demo_open,
+        }
+
     async def _execute_demo_entry(self, plan: TradePlan) -> tuple[int | None, DemoOrderReceipt | None, str]:
-        """Enforces portfolio caps + circuit breaker, then executes plan on Binance Demo."""
-        open_all = self.journal.get_open_signals()
-        demo_open = [r for r in open_all if self.journal.get_signal_meta(r).get("demo")]
+        """Enforces 1A portfolio caps, 30% untouched cash reserve, open-risk budget, and daily circuit breaker."""
+        bud = self._demo_budget_state()
+        demo_open = bud["demo_open"]
         if any(r["symbol"] == plan.symbol for r in demo_open):
             return None, None, f"{plan.symbol} için zaten açık bir demo pozisyon var."
-        hard_cap = self.settings.max_open_positions + 2
-        if len(demo_open) >= hard_cap:
-            return None, None, f"Toplam açık demo pozisyon sert tavanı dolu ({len(demo_open)}/{hard_cap})."
-        risky_open = [r for r in demo_open if r.get("status") not in ("BE_TRAIL", "TP2_BE")]
-        if len(risky_open) >= self.settings.max_open_positions:
-            return None, None, f"Maks riskli açık demo pozisyon kotası dolu ({len(risky_open)}/{self.settings.max_open_positions})."
-        same_dir = sum(1 for r in risky_open if r["direction"] == plan.direction)
+
+        if bud["eff_eq"] <= bud["reserve_floor"]:
+            return (
+                None,
+                None,
+                f"Dokunulmaz tampon kilidi aktif (Efektif kasa ${bud['eff_eq']:.2f} <= taban ${bud['reserve_floor']:.2f}).",
+            )
+
+        if self.settings.be_exempt_from_quota:
+            hard_cap = self.settings.max_open_positions + 2
+            if len(demo_open) >= hard_cap:
+                return None, None, f"Toplam açık demo pozisyon sert tavanı dolu ({len(demo_open)}/{hard_cap})."
+            quota_pool = [r for r in demo_open if r.get("status") not in ("BE_TRAIL", "TP2_BE")]
+        else:
+            quota_pool = demo_open
+
+        if len(quota_pool) >= self.settings.max_open_positions:
+            return None, None, f"Maks açık demo pozisyon kotası dolu ({len(quota_pool)}/{self.settings.max_open_positions})."
+        same_dir = sum(1 for r in quota_pool if r["direction"] == plan.direction)
         if same_dir >= self.settings.max_same_direction_positions:
-            return None, None, f"Aynı yön riskli demo ({plan.direction}) kotası dolu ({same_dir}/{self.settings.max_same_direction_positions})."
+            return None, None, f"Aynı yön demo ({plan.direction}) kotası dolu ({same_dir}/{self.settings.max_same_direction_positions})."
+
+        if bud["used_margin"] + plan.margin_usdt > bud["deployable_margin"]:
+            return (
+                None,
+                None,
+                f"%30 nakit tamponu kilidi: Kullanılan teminat (${bud['used_margin']:.1f} + ${plan.margin_usdt:.1f}) "
+                f"> kullanılabilir sınır (${bud['deployable_margin']:.1f} | dokunulmaz: ${bud['reserve_floor']:.1f}).",
+            )
+
+        max_open_risk_u = bud["eff_eq"] * (max(1.0, float(self.settings.max_open_risk_pct)) / 100.0)
+        if bud["open_risk_usdt"] + plan.risk_usdt > max_open_risk_u + 1e-6:
+            return (
+                None,
+                None,
+                f"Açık risk bütçesi dolu (${bud['open_risk_usdt']:.2f} + ${plan.risk_usdt:.2f} > ${max_open_risk_u:.2f}).",
+            )
+
         pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
         if pf["today_r"] <= -self.settings.daily_loss_limit_r:
             return None, None, f"Günlük zarar devre kesicisi aktif (Bugün {pf['today_r']:+.2f}R <= -{self.settings.daily_loss_limit_r:.1f}R)."
@@ -430,6 +509,7 @@ class ScalpTelegramBot:
                 "demo_filled_qty": rc.filled_qty,
                 "demo_init_qty": rc.filled_qty,
                 "demo_avg_price": rc.avg_price,
+                "demo_margin_usdt": round(rc.notional_usdt / max(1, rc.leverage), 4),
                 "demo_be_moved": False,
             },
         )
@@ -819,18 +899,21 @@ class ScalpTelegramBot:
 
         pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
         cb_tr = "🔴 TETİKLENDİ" if pf["today_r"] <= -self.settings.daily_loss_limit_r else "🟢 Normal"
-        d_open = [r for r in self.journal.get_open_signals() if self.journal.get_signal_meta(r).get("demo")]
-        d_risky = [r for r in d_open if r.get("status") not in ("BE_TRAIL", "TP2_BE")]
-        d_be = len(d_open) - len(d_risky)
-        d_long = sum(1 for r in d_risky if r["direction"] == "LONG")
-        d_short = sum(1 for r in d_risky if r["direction"] == "SHORT")
-        be_txt = f" | BE korumalı: <b>{d_be}</b> (toplam {len(d_open)}/{self.settings.max_open_positions + 2})" if d_be else ""
+        bud = self._demo_budget_state()
+        d_open = bud["demo_open"]
+        d_pool = [r for r in d_open if r.get("status") not in ("BE_TRAIL", "TP2_BE")] if self.settings.be_exempt_from_quota else d_open
+        d_be = sum(1 for r in d_open if r.get("status") in ("BE_TRAIL", "TP2_BE"))
+        d_long = sum(1 for r in d_pool if r["direction"] == "LONG")
+        d_short = sum(1 for r in d_pool if r["direction"] == "SHORT")
+        be_txt = f" | BE korumalı: <b>{d_be}</b>" if d_be else ""
+        max_or_u = bud["eff_eq"] * (self.settings.max_open_risk_pct / 100.0)
         lines = [
             f"🧪 <b>Binance Demo Hesabı</b> ({html.escape(self._demo_status_label())})",
             f"• Uç nokta: <code>demo-fapi.binance.com</code> (mainnet kilitli)",
             f"• Toplam USDT: <b>${snap.usdt_total:,.2f}</b> | Serbest: <b>${snap.usdt_free:,.2f}</b>",
-            f"• Boyutlandırma kasası: <b>${self.settings.account_equity_usdt:,.1f}</b> (Risk: <b>%{self.settings.risk_per_trade_pct:.2f}</b>)",
-            f"• Demo risk kotası: <b>{len(d_risky)}/{self.settings.max_open_positions}</b> (LONG <b>{d_long}/{self.settings.max_same_direction_positions}</b> | SHORT <b>{d_short}/{self.settings.max_same_direction_positions}</b>){be_txt}",
+            f"• Boyutlandırma kasası: <b>${self.settings.account_equity_usdt:,.1f}</b> (Efektif: <b>${bud['eff_eq']:,.2f}</b> | Risk: <b>%{self.settings.risk_per_trade_pct:.2f}</b>)",
+            f"• Nakit Tamponu (%{int(bud['reserve_pct']*100)}): <b>${bud['reserve_floor']:,.1f}</b> dokunulmaz | Marjin: <b>${bud['used_margin']:,.1f}/${bud['deployable_margin']:,.1f}</b> | Açık Risk: <b>${bud['open_risk_usdt']:,.2f}/${max_or_u:,.2f}</b>",
+            f"• Demo kota (1A): <b>{len(d_pool)}/{self.settings.max_open_positions}</b> (LONG <b>{d_long}/{self.settings.max_same_direction_positions}</b> | SHORT <b>{d_short}/{self.settings.max_same_direction_positions}</b>){be_txt}",
             f"• Açık emir: {snap.open_orders_count} normal | {snap.open_trigger_orders_count} SL/TP",
             f"• Devre kesici (Bugün {pf['today_r']:+.2f}R / -{self.settings.daily_loss_limit_r:.1f}R): {cb_tr}",
         ]

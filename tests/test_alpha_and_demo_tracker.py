@@ -318,7 +318,7 @@ def test_reconcile_demo_positions_protects_sl_moves_be_and_settles_exact(tmp_pat
     assert r_end is not None and r_end["status"] == "TP" and abs(float(r_end["realized_usdt"]) - 2.85) < 1e-4
 
 
-def test_be_trail_positions_do_not_consume_risk_direction_quota(tmp_path: Path) -> None:
+def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
     from src.bot.telegram_app import ScalpTelegramBot
     from src.exchange.demo_executor import DemoExecutionResult, DemoOrderReceipt
 
@@ -331,13 +331,17 @@ def test_be_trail_positions_do_not_consume_risk_direction_quota(tmp_path: Path) 
         risk_per_trade_pct=1.0,
         max_open_positions=6,
         max_same_direction_positions=3,
+        be_exempt_from_quota=False,
+        margin_reserve_pct=0.30,
+        max_open_risk_pct=6.5,
     )
     bot = ScalpTelegramBot(s)
     assert s.max_open_positions == 6 and s.max_same_direction_positions == 3
+    assert s.be_exempt_from_quota is False and s.margin_reserve_pct == 0.30
 
-    def _mk_plan(sym: str) -> object:
+    def _mk_plan(sym: str, direction: str = "LONG") -> object:
         sig = SetupSignal(
-            symbol=sym, direction="LONG", setup_type="BB_SQUEEZE_BO", setup_name_tr="t", signal_tf="1h",
+            symbol=sym, direction=direction, setup_type="BB_SQUEEZE_BO", setup_name_tr="t", signal_tf="1h",  # type: ignore[arg-type]
             score=80, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
             signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
             rsi14_5m=50.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
@@ -346,22 +350,33 @@ def test_be_trail_positions_do_not_consume_risk_direction_quota(tmp_path: Path) 
         assert plan is not None
         return plan
 
-    # 3 LONG open, but 1 is BE_TRAIL (risk-free) -> risky LONG count is 2/3, so 4th LONG must be allowed
-    for i, (sym, st) in enumerate([("A/USDT:USDT", "BE_TRAIL"), ("B/USDT:USDT", "OPEN"), ("C/USDT:USDT", "OPEN")]):
-        sid = bot.journal.add_signal(_mk_plan(sym))  # type: ignore[arg-type]
-        bot.journal.update_signal_meta(sid, {"demo": True})
+    # 1. Strict 1A (noBE): 3 LONG (1 BE_TRAIL + 2 OPEN) fills 3/3 LONG quota -> 4th LONG blocked
+    for sym, st in [("A/USDT:USDT", "BE_TRAIL"), ("B/USDT:USDT", "OPEN"), ("C/USDT:USDT", "OPEN")]:
+        sid = bot.journal.add_signal(_mk_plan(sym, "LONG"))  # type: ignore[arg-type]
+        bot.journal.update_signal_meta(sid, {"demo": True, "demo_margin_usdt": 3.0})
         if st != "OPEN":
             bot.journal.mark_signal_status(sid, st)
 
+    sid_blk, _, err_blk = asyncio.run(bot._execute_demo_entry(_mk_plan("D/USDT:USDT", "LONG")))  # type: ignore[arg-type]
+    assert sid_blk is None and "3/3" in err_blk
+
+    # 2. Opposite SHORT still allowed when margin reserve ($70 deployable) has plenty of room
     bot.demo.open_plan = AsyncMock(
         return_value=DemoExecutionResult(
             ok=True,
-            receipt=DemoOrderReceipt("D/USDT:USDT", "LONG", "e1", 0.5, 100.0, "sl1", 98.0, ["tp1"], 10, 50.0),
+            receipt=DemoOrderReceipt("S1/USDT:USDT", "SHORT", "e1", 0.5, 100.0, "sl1", 102.0, ["tp1"], 20, 50.0),
         )
     )
-    sid_new, rc, err = asyncio.run(bot._execute_demo_entry(_mk_plan("D/USDT:USDT")))  # type: ignore[arg-type]
-    assert err == "" and sid_new is not None and rc is not None
+    sid_ok, rc, err_ok = asyncio.run(bot._execute_demo_entry(_mk_plan("S1/USDT:USDT", "SHORT")))  # type: ignore[arg-type]
+    assert err_ok == "" and sid_ok is not None and rc is not None
 
-    # Now 3 risky LONGs open (B, C, D) -> 5th LONG must be blocked by direction quota (3/3)
-    sid_blk, _, err_blk = asyncio.run(bot._execute_demo_entry(_mk_plan("E/USDT:USDT")))  # type: ignore[arg-type]
-    assert sid_blk is None and "3/3" in err_blk
+    # 3. 30% untouched cash reserve guard: if used margin >= $69, new $2+ margin trade must be blocked
+    sid_big = bot.journal.add_signal(_mk_plan("S2/USDT:USDT", "SHORT"))  # type: ignore[arg-type]
+    bot.journal.update_signal_meta(sid_big, {"demo": True, "demo_margin_usdt": 60.0})
+    sid_res, _, err_res = asyncio.run(bot._execute_demo_entry(_mk_plan("S3/USDT:USDT", "SHORT")))  # type: ignore[arg-type]
+    assert sid_res is None and "tampon" in err_res.lower()
+
+    # 4. Reserve floor lock: if closed demo losses drop effective equity <= $30, block all new entries
+    bot.journal.close_signal_exact(sid_big, "SL", -72.0)
+    sid_flr, _, err_flr = asyncio.run(bot._execute_demo_entry(_mk_plan("S4/USDT:USDT", "SHORT")))  # type: ignore[arg-type]
+    assert sid_flr is None and "taban" in err_flr.lower()

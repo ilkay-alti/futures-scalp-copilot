@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     auto_scan_max_alerts_per_cycle: int = 4
     max_open_positions: int = 6
     max_same_direction_positions: int = 3
+    be_exempt_from_quota: bool = False
+    margin_reserve_pct: float = 0.30
+    max_open_risk_pct: float = 6.5
     daily_loss_limit_r: float = 3.0
 
     enable_setup_a_pullback: bool = False
