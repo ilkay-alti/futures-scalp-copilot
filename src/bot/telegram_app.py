@@ -384,11 +384,15 @@ class ScalpTelegramBot:
         demo_open = [r for r in open_all if self.journal.get_signal_meta(r).get("demo")]
         if any(r["symbol"] == plan.symbol for r in demo_open):
             return None, None, f"{plan.symbol} için zaten açık bir demo pozisyon var."
-        if len(demo_open) >= self.settings.max_open_positions:
-            return None, None, f"Maks açık demo pozisyon kotası dolu ({len(demo_open)}/{self.settings.max_open_positions})."
-        same_dir = sum(1 for r in demo_open if r["direction"] == plan.direction)
+        hard_cap = self.settings.max_open_positions + 2
+        if len(demo_open) >= hard_cap:
+            return None, None, f"Toplam açık demo pozisyon sert tavanı dolu ({len(demo_open)}/{hard_cap})."
+        risky_open = [r for r in demo_open if r.get("status") not in ("BE_TRAIL", "TP2_BE")]
+        if len(risky_open) >= self.settings.max_open_positions:
+            return None, None, f"Maks riskli açık demo pozisyon kotası dolu ({len(risky_open)}/{self.settings.max_open_positions})."
+        same_dir = sum(1 for r in risky_open if r["direction"] == plan.direction)
         if same_dir >= self.settings.max_same_direction_positions:
-            return None, None, f"Aynı yön demo ({plan.direction}) kotası dolu ({same_dir}/{self.settings.max_same_direction_positions})."
+            return None, None, f"Aynı yön riskli demo ({plan.direction}) kotası dolu ({same_dir}/{self.settings.max_same_direction_positions})."
         pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
         if pf["today_r"] <= -self.settings.daily_loss_limit_r:
             return None, None, f"Günlük zarar devre kesicisi aktif (Bugün {pf['today_r']:+.2f}R <= -{self.settings.daily_loss_limit_r:.1f}R)."
@@ -816,14 +820,17 @@ class ScalpTelegramBot:
         pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
         cb_tr = "🔴 TETİKLENDİ" if pf["today_r"] <= -self.settings.daily_loss_limit_r else "🟢 Normal"
         d_open = [r for r in self.journal.get_open_signals() if self.journal.get_signal_meta(r).get("demo")]
-        d_long = sum(1 for r in d_open if r["direction"] == "LONG")
-        d_short = sum(1 for r in d_open if r["direction"] == "SHORT")
+        d_risky = [r for r in d_open if r.get("status") not in ("BE_TRAIL", "TP2_BE")]
+        d_be = len(d_open) - len(d_risky)
+        d_long = sum(1 for r in d_risky if r["direction"] == "LONG")
+        d_short = sum(1 for r in d_risky if r["direction"] == "SHORT")
+        be_txt = f" | BE korumalı: <b>{d_be}</b> (toplam {len(d_open)}/{self.settings.max_open_positions + 2})" if d_be else ""
         lines = [
             f"🧪 <b>Binance Demo Hesabı</b> ({html.escape(self._demo_status_label())})",
             f"• Uç nokta: <code>demo-fapi.binance.com</code> (mainnet kilitli)",
             f"• Toplam USDT: <b>${snap.usdt_total:,.2f}</b> | Serbest: <b>${snap.usdt_free:,.2f}</b>",
             f"• Boyutlandırma kasası: <b>${self.settings.account_equity_usdt:,.1f}</b> (Risk: <b>%{self.settings.risk_per_trade_pct:.2f}</b>)",
-            f"• Demo kota: <b>{len(d_open)}/{self.settings.max_open_positions}</b> (LONG <b>{d_long}/{self.settings.max_same_direction_positions}</b> | SHORT <b>{d_short}/{self.settings.max_same_direction_positions}</b>)",
+            f"• Demo risk kotası: <b>{len(d_risky)}/{self.settings.max_open_positions}</b> (LONG <b>{d_long}/{self.settings.max_same_direction_positions}</b> | SHORT <b>{d_short}/{self.settings.max_same_direction_positions}</b>){be_txt}",
             f"• Açık emir: {snap.open_orders_count} normal | {snap.open_trigger_orders_count} SL/TP",
             f"• Devre kesici (Bugün {pf['today_r']:+.2f}R / -{self.settings.daily_loss_limit_r:.1f}R): {cb_tr}",
         ]
