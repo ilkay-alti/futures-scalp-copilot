@@ -58,6 +58,7 @@ STATUS_LABELS_TR = {
     "OPEN": "AÇIK",
     "BE_TRAIL": "Başabaş Koruma (Stop → BE)",
     "PROFIT_TRAIL": "Kârda İz Süren Stop",
+    "TRAIL_WIN": "İz Süren Stop (Kârla)",
     "TP1_TRAIL": "TP1 Alındı (Stop -0.35R)",
     "TP2_BE": "TP2 Alındı (Stop Başabaş)",
     "TP1": "Hedef (TP)",
@@ -108,13 +109,20 @@ def _tradingview_url(symbol: str, signal_tf: str = "5m") -> str:
 def _format_tv_pinescript(plan: TradePlan, price_fmt: Callable[[str, float], str]) -> str:
     pair = plan.symbol.split(":")[0].replace("/", "").upper()
     p = lambda v: price_fmt(plan.symbol, v)
-    w1, _, w3 = plan.tp_weights
+    w1, w2, w3 = plan.tp_weights
     lines = [
         "//@version=5",
         f'indicator("{pair} {plan.direction} ({plan.signal_tf})", overlay=true)',
         f'e = hline({p(plan.entry_price)}, "Giris", color.gray, hline.style_dashed)',
         f'sl = hline({p(plan.stop_loss)}, "SL", color.red, hline.style_solid, 2)',
     ]
+    if plan.exit_mode in ("TBE", "FIXED") or (w2 <= 0 and w3 <= 0):
+        lines.append(f'tp = hline({p(plan.tp1)}, "TP", color.green, hline.style_solid, 2)')
+        if plan.exit_mode == "TBE" and plan.be_trigger_price > 0:
+            lines.append(f'hline({p(plan.be_trigger_price)}, "+1R Kar Kilidi", color.orange, hline.style_dotted)')
+        lines.append("fill(e, sl, color.new(color.red, 86))")
+        lines.append("fill(e, tp, color.new(color.green, 88))")
+        return "\n".join(lines)
     if w1 > 0:
         lines.append(f'hline({p(plan.tp1)}, "TP1", color.lime, hline.style_dotted)')
     lines.append(f't2 = hline({p(plan.tp2)}, "TP2", color.green, hline.style_solid, 2)')
@@ -291,6 +299,7 @@ class ScalpTelegramBot:
         self._heatmap_cache: tuple[float, RsiHeatmap, str, int] | None = None
         self.liq_tracker: LiveLiquidationTracker = LiveLiquidationTracker()
         self._known_chats: set[int] = set()
+        self._warned_orphans: set[str] = set()
         self._chat_msg_ids: dict[int, set[int]] = {}
         self._started_at: float = time.time()
         self._last_scan_at: float | None = None
@@ -946,23 +955,51 @@ class ScalpTelegramBot:
         lines.append("\n<i>Mod değiştir: <code>/demo auto</code> | <code>/demo manual</code> | <code>/demo off</code></i>")
         await self._reply(update.effective_message, "\n".join(lines), parse_mode=ParseMode.HTML)
 
+    async def _finalize_demo_journal_close(
+        self,
+        row: dict[str, Any],
+        fill_px: float = 0.0,
+        status: str = "MANUAL_CLOSE",
+    ) -> tuple[dict[str, Any] | None, float]:
+        """Records exact Demo realized PnL when available, falling back to manual_close_signal."""
+        sig_id = int(row["id"])
+        sym = str(row["symbol"])
+        close_px = float(fill_px or 0.0)
+        exact_usdt: float | None = None
+        try:
+            created_ms = int(datetime.fromisoformat(row["created_at"]).astimezone(timezone.utc).timestamp() * 1000) - 60_000
+            await asyncio.sleep(0.3)
+            exact_usdt, trade_px = await self.demo.fetch_symbol_realized_pnl(sym, created_ms)
+            if close_px <= 0 and trade_px:
+                close_px = float(trade_px)
+        except Exception:
+            pass
+        if close_px <= 0:
+            try:
+                snap = await self.client.fetch_pair_snapshot(sym)
+                if snap and snap.last_price > 0:
+                    close_px = snap.last_price
+            except Exception:
+                pass
+        if exact_usdt is not None:
+            return self.journal.close_signal_exact(sig_id, status, exact_usdt, close_price=(close_px or None)), close_px
+        use_px = close_px if close_px > 0 else float(row["entry"])
+        return self.journal.manual_close_signal(sig_id, use_px), use_px
+
     async def _run_kill_switch(self) -> str:
         async with self._action_lock:
             self.demo_mode = "off"
             self.journal.set_setting("demo_mode", "off")
             res = await self.demo.kill_all()
-            # Mark open demo-backed journal records closed
+            failed_set = set(res.get("failed_positions") or [])
+            # Only close SQLite demo rows whose exchange position did NOT fail to close
             closed_j = 0
             for row in self.journal.get_open_signals():
                 if self.journal.get_signal_meta(row).get("demo"):
-                    px = float(row["entry"])
-                    try:
-                        snap = await self.client.fetch_pair_snapshot(row["symbol"])
-                        if snap and snap.last_price > 0:
-                            px = snap.last_price
-                    except Exception:
-                        pass
-                    if self.journal.manual_close_signal(int(row["id"]), px):
+                    if str(row["symbol"]) in failed_set:
+                        continue
+                    ev, _ = await self._finalize_demo_journal_close(row, status="MANUAL_CLOSE")
+                    if ev:
                         closed_j += 1
             errs = ("\n⚠️ Hatalar: " + "; ".join(html.escape(e) for e in res["errors"])) if res["errors"] else ""
             closed_list = ", ".join(res["closed_positions"]) or "Yok"
@@ -1216,10 +1253,17 @@ class ScalpTelegramBot:
                 active_sl = entry_v * (1.0 + cost) if r["direction"] == "LONG" else entry_v * (1.0 - cost)
             r_now = float(r.get("realized_r") or 0.0)
             r_txt = f" ({r_now:+.2f}R)" if r_now != 0.0 else ""
+            is_single_tp = meta.get("exit_mode") in ("TBE", "FIXED") or abs(float(r["tp1"]) - float(r["tp2"])) < 1e-12
+            tp_txt = (
+                f"TP: <code>{p(r['tp1'])}</code>"
+                if is_single_tp
+                else f"TP1: <code>{p(r['tp1'])}</code> | TP2: <code>{p(r['tp2'])}</code>"
+            )
+            lock_txt = f" | Kilit: +{float(meta['demo_locked_r']):.2f}R" if meta.get("demo_locked_r") else ""
             lines.append(
                 f"• <b>#{r['id']}</b> {html.escape(r['symbol'])} {r['direction']} ({r['leverage']}x) | "
                 f"Giriş: <code>{p(r['entry'])}</code> | Aktif SL: <code>{p(active_sl)}</code> | "
-                f"TP1: <code>{p(r['tp1'])}</code> | TP2: <code>{p(r['tp2'])}</code> | "
+                f"{tp_txt}{lock_txt} | "
                 f"Durum: {html.escape(st_tr)}{r_txt}"
             )
         await self._reply(update.effective_message, "\n".join(lines), parse_mode=ParseMode.HTML)
@@ -1239,32 +1283,20 @@ class ScalpTelegramBot:
                 return
             close_px = 0.0
             demo_note = ""
-            exact_usdt: float | None = None
             is_demo_row = bool(self.journal.get_signal_meta(row).get("demo") and self.demo.is_configured)
             if is_demo_row:
                 ok, fill_px, err = await self.demo.close_symbol_position(row["symbol"], client_tag=f"c{sig_id}")
                 if not ok:
                     await self._reply(update.effective_message, f"❌ Demo pozisyon kapatılamadı: <code>{html.escape(err)}</code>", parse_mode=ParseMode.HTML)
                     return
-                close_px = fill_px
                 demo_note = " (Demo)"
-                try:
-                    created_ms = int(datetime.fromisoformat(row["created_at"]).astimezone(timezone.utc).timestamp() * 1000) - 60_000
-                    await asyncio.sleep(0.4)
-                    exact_usdt, trade_px = await self.demo.fetch_symbol_realized_pnl(row["symbol"], created_ms)
-                    if close_px <= 0 and trade_px:
-                        close_px = trade_px
-                except Exception:
-                    pass
-            if close_px <= 0:
+                ev, close_px = await self._finalize_demo_journal_close(row, fill_px=fill_px, status="MANUAL_CLOSE")
+            else:
                 snap = await self.client.fetch_pair_snapshot(row["symbol"])
                 if not snap or snap.last_price <= 0:
                     await self._reply(update.effective_message, "Anlık piyasa fiyatı alınamadı, tekrar deneyin.")
                     return
                 close_px = snap.last_price
-            if exact_usdt is not None:
-                ev = self.journal.close_signal_exact(sig_id, "MANUAL_CLOSE", exact_usdt, close_price=close_px)
-            else:
                 ev = self.journal.manual_close_signal(sig_id, close_px)
             if not ev:
                 await self._reply(update.effective_message, "Pozisyon kapatılamadı.")
@@ -1347,16 +1379,16 @@ class ScalpTelegramBot:
                         if cq.message:
                             await self._reply(cq.message, f"❌ Demo pozisyon kapatılamadı: <code>{html.escape(err)}</code>", parse_mode=ParseMode.HTML)
                         return
-                    close_px = fill_px
                     demo_note = " (Demo)"
-                if close_px <= 0:
+                    ev, close_px = await self._finalize_demo_journal_close(row, fill_px=fill_px, status="MANUAL_CLOSE")
+                else:
                     snap = await self.client.fetch_pair_snapshot(row["symbol"])
                     if not snap or snap.last_price <= 0:
                         if cq.message:
                             await self._reply(cq.message, "Anlık fiyat alınamadı, tekrar deneyin.")
                         return
                     close_px = snap.last_price
-                ev = self.journal.manual_close_signal(sig_id, close_px)
+                    ev = self.journal.manual_close_signal(sig_id, close_px)
                 if ev and cq.message:
                     pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
                     p = self.client.format_price(ev["symbol"], close_px)
@@ -1550,7 +1582,7 @@ class ScalpTelegramBot:
         demo_open_rows = [
             r for r in self.journal.get_open_signals() if self.journal.get_signal_meta(r).get("demo")
         ]
-        if not demo_open_rows:
+        if not demo_open_rows and not self.demo.is_connected:
             return 0
 
         dsnap = await self.demo.fetch_account_snapshot()
@@ -1558,6 +1590,34 @@ class ScalpTelegramBot:
         targets = self._known_chats or self.settings.allowed_user_ids
         now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         updates = 0
+
+        # Detect untracked orphan Demo positions (present on exchange, absent in SQLite)
+        tracked_syms = {str(r["symbol"]) for r in demo_open_rows}
+        for orphan_sym in sorted(set(live_by_sym) - tracked_syms):
+            if orphan_sym in self._warned_orphans:
+                continue
+            self._warned_orphans.add(orphan_sym)
+            opos = live_by_sym[orphan_sym]
+            try:
+                otrg = await self.demo.fetch_symbol_open_trigger_orders(orphan_sym)
+            except Exception:
+                otrg = None
+            sl_warn = (
+                "\n🚨 <b>SL YOK! Acil kontrol edin.</b>"
+                if (otrg is not None and not self._has_stop_loss_order(otrg, ""))
+                else ""
+            )
+            updates += 1
+            await self._notify_targets(
+                app,
+                targets,
+                f"⚠️ <b>Takipsiz Demo Pozisyon Tespit Edildi</b>\n"
+                f"• <b>{html.escape(orphan_sym)}</b> ({opos.direction} {opos.leverage}x) "
+                f"miktar: <code>{opos.contracts}</code> | PnL: <b>{opos.unrealized_pnl:+.2f}$</b>{sl_warn}",
+            )
+        self._warned_orphans &= set(live_by_sym)
+        if not demo_open_rows:
+            return updates
 
         for r in demo_open_rows:
             sig_id = int(r["id"])
@@ -1583,7 +1643,11 @@ class ScalpTelegramBot:
                 if net_u is not None:
                     risk_u = max(1e-9, float(r.get("risk_usdt") or 1.0))
                     ratio = net_u / risk_u
-                    status = "TP" if ratio >= 0.30 else ("BE" if ratio > -0.25 else "SL")
+                    status = (
+                        "TP"
+                        if ratio >= 0.30
+                        else ("TRAIL_WIN" if (ratio >= 0.05 and r.get("status") == "PROFIT_TRAIL") else ("BE" if ratio > -0.25 else "SL"))
+                    )
                     ev_r = self.journal.close_signal_exact(sig_id, status, net_u, close_price=close_px, now_utc=now)
                 else:
                     px = close_px or float(r["entry"])
@@ -1670,18 +1734,24 @@ class ScalpTelegramBot:
                             f"• <b>{html.escape(sym)}</b> ({direction}): <code>{html.escape(err_r)}</code>",
                         )
                 if trg_orders is not None and not self._has_take_profit_order(trg_orders) and float(r.get("tp1") or 0.0) > 0:
-                    ok_tp, tp_id, tp_px, _ = await self.demo.ensure_take_profit(
-                        sym, direction, float(r["tp1"]), pos.contracts, client_tag=f"tpr{sig_id}"
+                    tp_target = float(r["tp1"])
+                    tp_side_ok = (
+                        pos.mark_price <= 0
+                        or ((tp_target > pos.mark_price) if direction == "LONG" else (tp_target < pos.mark_price))
                     )
-                    if ok_tp and tp_id:
-                        updates += 1
-                        self.journal.update_signal_meta(sig_id, {"demo_tp_ids": [tp_id]})
-                        await self._notify_targets(
-                            app,
-                            targets,
-                            f"🎯 <b>Eksik Demo TP Kuruldu (#{sig_id})</b>\n"
-                            f"• <b>{html.escape(sym)}</b> ({direction}) → <code>{self.client.format_price(sym, tp_px)}</code>",
+                    if tp_side_ok:
+                        ok_tp, tp_id, tp_px, _ = await self.demo.ensure_take_profit(
+                            sym, direction, tp_target, pos.contracts, client_tag=f"tpr{sig_id}"
                         )
+                        if ok_tp and tp_id:
+                            updates += 1
+                            self.journal.update_signal_meta(sig_id, {"demo_tp_ids": [tp_id]})
+                            await self._notify_targets(
+                                app,
+                                targets,
+                                f"🎯 <b>Eksik Demo TP Kuruldu (#{sig_id})</b>\n"
+                                f"• <b>{html.escape(sym)}</b> ({direction}) → <code>{self.client.format_price(sym, tp_px)}</code>",
+                            )
 
             # Live profit-lock trailing stop (updates every 60s from Demo mark_price; locks profit from +1.0R upward)
             if self.settings.enable_profit_lock_trailing and exit_mode in ("TBE", "FIXED"):
@@ -1703,10 +1773,10 @@ class ScalpTelegramBot:
                     if lock_res is not None:
                         cand_sl, lock_r = lock_res
                         cur_sl = float(meta.get("demo_sl_price") or orig_sl)
-                        step_tol = 0.02 * sl_dist if r["status"] == "OPEN" else 0.20 * sl_dist
+                        step_tol = 0.02 * sl_dist if r["status"] in ("OPEN", "BE_TRAIL") else 0.20 * sl_dist
                         improves = (cand_sl > cur_sl + step_tol) if direction == "LONG" else (cand_sl < cur_sl - step_tol)
                         if improves:
-                            ok_sl, new_sl_id, _ = await self.demo.replace_stop_loss(
+                            ok_sl, new_sl_id, err_sl = await self.demo.replace_stop_loss(
                                 sym,
                                 direction,
                                 cand_sl,
@@ -1716,13 +1786,15 @@ class ScalpTelegramBot:
                             )
                             if ok_sl:
                                 updates += 1
+                                rnd_fn = getattr(self.demo, "round_price", None)
+                                stored_sl = (rnd_fn(sym, cand_sl) or cand_sl) if callable(rnd_fn) else cand_sl
                                 self.journal.mark_signal_status(sig_id, "PROFIT_TRAIL")
                                 self.journal.update_signal_meta(
                                     sig_id,
                                     {
                                         "demo_be_moved": True,
                                         "demo_sl_id": new_sl_id,
-                                        "demo_sl_price": cand_sl,
+                                        "demo_sl_price": stored_sl,
                                         "demo_locked_r": round(lock_r, 2),
                                         "demo_peak_r": round(peak_r, 3),
                                     },
@@ -1732,11 +1804,19 @@ class ScalpTelegramBot:
                                     targets,
                                     f"🛡️ <b>İz Süren Stop Kârda Kilitlendi (#{sig_id})</b>\n"
                                     f"• <b>{html.escape(sym)}</b> ({direction}) zirve: <b>+{peak_r:.2f}R</b>\n"
-                                    f"• Yeni SL (Mark): <code>{self.client.format_price(sym, cand_sl)}</code> "
+                                    f"• Yeni SL (Mark): <code>{self.client.format_price(sym, stored_sl)}</code> "
                                     f"(en az <b>+{lock_r:.2f}R</b> kâr kilidi)",
                                 )
-                            elif new_sl_id:
-                                self.journal.update_signal_meta(sig_id, {"demo_sl_id": new_sl_id})
+                            else:
+                                if new_sl_id:
+                                    self.journal.update_signal_meta(sig_id, {"demo_sl_id": new_sl_id})
+                                if "KRİTİK" in err_sl:
+                                    await self._notify_targets(
+                                        app,
+                                        targets,
+                                        f"🚨 <b>KRİTİK: İz Süren SL Güncellenemedi (#{sig_id})</b>\n"
+                                        f"• <b>{html.escape(sym)}</b> ({direction}): <code>{html.escape(err_sl)}</code>",
+                                    )
             elif exit_mode == "TBE" and r["status"] == "OPEN" and not meta.get("demo_be_moved"):
                 be_trig = float(meta.get("be_trigger_price") or 0.0)
                 entry_v = float(meta.get("demo_avg_price") or r["entry"])
@@ -1764,26 +1844,36 @@ class ScalpTelegramBot:
                                     mark_ok = (pos.mark_price > be_sl) if direction == "LONG" else (pos.mark_price < be_sl)
                                     if reached and safe_cl and (pos.mark_price <= 0 or mark_ok):
                                         old_sl_px = float(meta.get("demo_sl_price") or r["sl"])
-                                        ok_sl, new_sl_id, _ = await self.demo.replace_stop_loss(
+                                        ok_sl, new_sl_id, err_sl = await self.demo.replace_stop_loss(
                                             sym, direction, be_sl, str(meta.get("demo_sl_id") or ""),
                                             client_tag=f"be{sig_id}", old_sl_price=old_sl_px,
                                         )
                                         if ok_sl:
                                             updates += 1
+                                            rnd_fn = getattr(self.demo, "round_price", None)
+                                            stored_be = (rnd_fn(sym, be_sl) or be_sl) if callable(rnd_fn) else be_sl
                                             self.journal.mark_signal_status(sig_id, "BE_TRAIL")
                                             self.journal.update_signal_meta(
                                                 sig_id,
-                                                {"demo_be_moved": True, "demo_sl_id": new_sl_id, "demo_sl_price": be_sl},
+                                                {"demo_be_moved": True, "demo_sl_id": new_sl_id, "demo_sl_price": stored_be},
                                             )
                                             await self._notify_targets(
                                                 app,
                                                 targets,
                                                 f"🛡️ <b>Demo SL Başabaşa Taşındı (#{sig_id})</b>\n"
                                                 f"• <b>{html.escape(sym)}</b> ({direction}) +1R görüldü.\n"
-                                                f"• Yeni SL (Mark): <code>{self.client.format_price(sym, be_sl)}</code>",
+                                                f"• Yeni SL (Mark): <code>{self.client.format_price(sym, stored_be)}</code>",
                                             )
-                                        elif new_sl_id:
-                                            self.journal.update_signal_meta(sig_id, {"demo_sl_id": new_sl_id})
+                                        else:
+                                            if new_sl_id:
+                                                self.journal.update_signal_meta(sig_id, {"demo_sl_id": new_sl_id})
+                                            if "KRİTİK" in err_sl:
+                                                await self._notify_targets(
+                                                    app,
+                                                    targets,
+                                                    f"🚨 <b>KRİTİK: BE SL Taşınamadı (#{sig_id})</b>\n"
+                                                    f"• <b>{html.escape(sym)}</b> ({direction}): <code>{html.escape(err_sl)}</code>",
+                                                )
                     except Exception as exc:
                         _log(f"Demo BE kontrol hatası (#{sig_id} {sym}): {exc}")
 
@@ -1942,6 +2032,7 @@ class ScalpTelegramBot:
                             kb = self._approved_keyboard(key, d_id, plan.symbol, is_demo=True, signal_tf=plan.signal_tf)
                             _log(f"Oto-demo açıldı: #{d_id} {plan.symbol} {plan.direction} qty={d_rc.filled_qty} @ {d_rc.avg_price}")
                         else:
+                            _log(f"Oto-demo atlandı: {plan.symbol} ({plan.direction}) — {d_err}")
                             text += f"\n\nℹ️ <i>Demo oto-emir atlandı: {html.escape(d_err)}</i>"
                     for chat_id in targets:
                         try:

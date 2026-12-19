@@ -201,6 +201,10 @@ class BinanceDemoExecutor:
         except Exception:
             return 0.0
 
+    def round_price(self, symbol: str, price: float) -> float:
+        """Public wrapper for exchange price precision rounding."""
+        return self._round_price(symbol, price)
+
     def _round_price(self, symbol: str, price: float) -> float:
         if price <= 0:
             return 0.0
@@ -543,6 +547,8 @@ class BinanceDemoExecutor:
             )
 
         async with self._lock:
+            entry_filled_qty = 0.0
+            sl_attached = False
             try:
                 if not self._markets_loaded:
                     await self.exchange.load_markets()
@@ -596,6 +602,7 @@ class BinanceDemoExecutor:
                     None,
                     {"clientOrderId": _make_client_id(f"{client_tag}_ent")},
                 )
+                entry_filled_qty = qty
                 entry_id = _extract_order_id(entry_order)
                 filled = float(entry_order.get("filled") or 0.0)
                 avg_px = float(entry_order.get("average") or entry_order.get("price") or 0.0)
@@ -618,6 +625,7 @@ class BinanceDemoExecutor:
                 if avg_px <= 0:
                     avg_px = demo_px
                 filled = self._round_qty(plan.symbol, filled) or qty
+                entry_filled_qty = filled
 
                 # Validate SL side against actual fill/mark before placing; if breached, flatten immediately
                 cur_mark = await self._get_mark_price(plan.symbol) or avg_px
@@ -641,6 +649,7 @@ class BinanceDemoExecutor:
                         error_tr=f"Stop Loss kurulamadı ({sl_err}); pozisyon acil kapatıldı={fl}.",
                         emergency_closed=fl,
                     )
+                sl_attached = True
 
                 # Attach TP legs (best effort; position is already protected by server-side SL)
                 warnings: list[str] = []
@@ -715,6 +724,13 @@ class BinanceDemoExecutor:
                     ),
                 )
             except Exception as exc:
+                if entry_filled_qty > 0 and not sl_attached:
+                    fl = await self._emergency_flatten_unlocked(plan.symbol, plan.direction, entry_filled_qty, client_tag)
+                    return DemoExecutionResult(
+                        ok=False,
+                        error_tr=f"Beklenmeyen hata ({self._safe_err(exc)}); pozisyon güvenlik için acil kapatıldı={fl}.",
+                        emergency_closed=fl,
+                    )
                 return DemoExecutionResult(ok=False, error_tr=self._safe_err(exc))
 
     async def replace_stop_loss(
@@ -750,6 +766,23 @@ class BinanceDemoExecutor:
                         cancelled_old = True
                     except Exception:
                         pass
+                # Discover & cancel any remaining open STOP trigger orders to prevent Binance -4130
+                try:
+                    existing_trgs = await self.exchange.fetch_open_orders(symbol, params={"trigger": True})
+                    for o in existing_trgs or []:
+                        info = o.get("info") if isinstance(o.get("info"), dict) else {}
+                        otype = str(info.get("orderType") or o.get("type") or info.get("type") or "").upper()
+                        if "STOP" not in otype or "TAKE_PROFIT" in otype:
+                            continue
+                        oid = str(o.get("id") or info.get("algoId") or info.get("orderId") or "")
+                        if oid:
+                            try:
+                                await self.exchange.cancel_order(oid, symbol, params={"trigger": True})
+                                cancelled_old = True
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
                 sl_id, _, err = await self._place_stop_loss_unlocked(symbol, direction, new_sl, qty, client_tag)
                 if err:
                     if cancelled_old and old_sl_price > 0:
@@ -875,14 +908,44 @@ class BinanceDemoExecutor:
             open_pos: list[tuple[str, str, float]] = []
             errors: list[str] = []
 
-            for params in ({}, {"trigger": True}):
-                try:
-                    ords = await self.exchange.fetch_open_orders(params=params)
-                    for o in ords or []:
-                        if o.get("symbol"):
-                            symbols.add(str(o["symbol"]))
-                except Exception as exc:
-                    errors.append(self._safe_err(exc))
+            id_to_sym: dict[str, str] = {}
+            markets_by_id = getattr(self.exchange, "markets_by_id", None) or {}
+            if isinstance(markets_by_id, dict):
+                for mid, entry in markets_by_id.items():
+                    if isinstance(entry, list) and entry:
+                        id_to_sym[str(mid)] = str(entry[0].get("symbol") or "")
+                    elif isinstance(entry, dict):
+                        id_to_sym[str(mid)] = str(entry.get("symbol") or "")
+            for sym_k, mkt_v in (self.exchange.markets or {}).items():
+                if isinstance(mkt_v, dict) and mkt_v.get("id"):
+                    id_to_sym.setdefault(str(mkt_v["id"]), str(sym_k))
+
+            raw_open_fn = getattr(self.exchange, "fapiPrivateGetOpenOrders", None)
+            raw_algo_fn = getattr(self.exchange, "fapiPrivateGetOpenAlgoOrders", None)
+            if callable(raw_open_fn) or callable(raw_algo_fn):
+                for fn in (raw_open_fn, raw_algo_fn):
+                    if not callable(fn):
+                        continue
+                    try:
+                        ords = await fn({})
+                        for o in ords or []:
+                            mid = str(o.get("symbol") or "")
+                            if not mid:
+                                continue
+                            mapped = id_to_sym.get(mid, mid if "/" in mid else "")
+                            if mapped:
+                                symbols.add(mapped)
+                    except Exception as exc:
+                        errors.append(self._safe_err(exc))
+            else:
+                for params in ({}, {"trigger": True}):
+                    try:
+                        ords = await self.exchange.fetch_open_orders(params=params)
+                        for o in ords or []:
+                            if o.get("symbol"):
+                                symbols.add(str(o["symbol"]))
+                    except Exception as exc:
+                        errors.append(self._safe_err(exc))
 
             try:
                 raw_pos = await self.exchange.fetch_positions()
@@ -896,12 +959,9 @@ class BinanceDemoExecutor:
             except Exception as exc:
                 errors.append(self._safe_err(exc))
 
-            cancelled_syms = 0
-            for sym in sorted(symbols):
-                await self._cancel_symbol_orders_unlocked(sym)
-                cancelled_syms += 1
-
+            # Close positions FIRST so server-side SL remains armed if a market close fails
             closed_syms: list[str] = []
+            failed_syms: set[str] = set()
             for sym, direction, qty in open_pos:
                 exit_side = "sell" if direction == "LONG" else "buy"
                 try:
@@ -915,10 +975,17 @@ class BinanceDemoExecutor:
                     )
                     closed_syms.append(sym)
                 except Exception as exc:
+                    failed_syms.add(sym)
                     errors.append(f"{sym}: {self._safe_err(exc)}")
+
+            cancelled_syms = 0
+            for sym in sorted(symbols - failed_syms):
+                await self._cancel_symbol_orders_unlocked(sym)
+                cancelled_syms += 1
 
             return {
                 "cancelled_symbols": cancelled_syms,
                 "closed_positions": closed_syms,
+                "failed_positions": sorted(failed_syms),
                 "errors": errors,
             }

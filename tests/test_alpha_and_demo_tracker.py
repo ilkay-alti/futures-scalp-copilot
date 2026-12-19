@@ -501,3 +501,163 @@ def test_profit_lock_trailing_steps_up_and_never_moves_back(tmp_path: Path) -> N
     u3 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(minutes=2)))
     assert u3 == 0
     bot.demo.replace_stop_loss.assert_not_called()
+
+
+def test_be_trail_upgrades_to_profit_trail_and_classifies_trail_win(tmp_path: Path) -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+
+    s = Settings(
+        db_path=str(tmp_path / "be_up.db"),
+        telegram_allowed_user_ids="123",
+        binance_demo_api_key="k",
+        binance_demo_api_secret="sec",
+        account_equity_usdt=100.0,
+        risk_per_trade_pct=1.0,
+        enable_profit_lock_trailing=True,
+    )
+    bot = ScalpTelegramBot(s)
+    bot._known_chats = {123}
+    bot.client.format_price = MagicMock(side_effect=lambda sym, px: f"{float(px):.4f}")
+    bot.demo.round_price = MagicMock(side_effect=lambda sym, px: round(float(px), 4))  # type: ignore[method-assign]
+
+    sig = SetupSignal(
+        symbol="1000PEPE/USDT:USDT", direction="LONG", setup_type="BB_SQUEEZE_BO", setup_name_tr="t", signal_tf="1h",
+        score=82, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
+        signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
+        rsi14_5m=50.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
+    )
+    plan, _ = build_trade_plan(sig, s)
+    assert plan is not None
+    created = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 10, 8, 5, tzinfo=timezone.utc)
+    sig_id = bot.journal.add_signal(plan, created_at=created)
+    # Reproduce #5 1000PEPE state: BE_TRAIL at entry*(1+cost) = 100.13, peak_r = 1.30
+    bot.journal.mark_signal_status(sig_id, "BE_TRAIL")
+    bot.journal.update_signal_meta(
+        sig_id,
+        {
+            "demo": True,
+            "demo_sl_id": "sl_be",
+            "demo_sl_price": 100.13,
+            "demo_avg_price": 100.0,
+            "demo_init_qty": 0.5,
+            "demo_peak_r": 1.30,
+        },
+    )
+    fake_app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1))))
+    bot.demo.fetch_symbol_open_trigger_orders = AsyncMock(
+        return_value=[
+            {"id": "sl_be", "info": {"orderType": "STOP_MARKET"}},
+            {"id": "tp0", "info": {"orderType": "TAKE_PROFIT_MARKET"}},
+        ]
+    )
+    bot.demo.fetch_account_snapshot = AsyncMock(
+        return_value=DemoAccountSnapshot(
+            5001.3, 4990.0, [DemoPosition("1000PEPE/USDT:USDT", "LONG", 0.5, 100.0, 102.60, 1.30, 14, "isolated")], 0, 2
+        )
+    )
+    bot.demo.replace_stop_loss = AsyncMock(return_value=(True, "sl_prof", ""))
+    upd = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now))
+    assert upd == 1
+    row_after = bot.journal.get_signal_by_id(sig_id)
+    assert row_after is not None and row_after["status"] == "PROFIT_TRAIL"
+    meta_after = bot.journal.get_signal_meta(row_after)
+    assert float(meta_after["demo_sl_price"]) == round(100.13 + 0.10 * 2.0, 4)
+
+    # When closed on Demo with +0.15R from PROFIT_TRAIL -> status must be TRAIL_WIN
+    bot.demo.fetch_account_snapshot = AsyncMock(return_value=DemoAccountSnapshot(5000.15, 5000.15, [], 0, 0))
+    bot.demo.cancel_symbol_orders = AsyncMock(return_value=0)
+    bot.demo.fetch_symbol_realized_pnl = AsyncMock(return_value=(0.15, 100.33))
+    upd_close = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(minutes=5)))
+    assert upd_close == 1
+    r_closed = bot.journal.get_signal_by_id(sig_id)
+    assert r_closed is not None and r_closed["status"] == "TRAIL_WIN"
+
+
+def test_reconcile_alerts_on_kritik_sl_and_untracked_orphan(tmp_path: Path) -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+
+    s = Settings(
+        db_path=str(tmp_path / "alert.db"),
+        telegram_allowed_user_ids="123",
+        binance_demo_api_key="k",
+        binance_demo_api_secret="sec",
+        account_equity_usdt=100.0,
+        risk_per_trade_pct=1.0,
+        enable_profit_lock_trailing=True,
+    )
+    bot = ScalpTelegramBot(s)
+    bot._known_chats = {123}
+    bot._connected_override = True
+    bot.demo._connected = True
+    bot.client.format_price = MagicMock(side_effect=lambda sym, px: f"{float(px):.2f}")
+    fake_app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1))))
+
+    # 1. Untracked orphan position with NO SL alerts once and does not spam second poll
+    bot.demo.fetch_account_snapshot = AsyncMock(
+        return_value=DemoAccountSnapshot(
+            5000.0, 4990.0, [DemoPosition("XRP/USDT:USDT", "SHORT", 10.0, 1.0, 1.02, -0.2, 10, "isolated")], 0, 0
+        )
+    )
+    bot.demo.fetch_symbol_open_trigger_orders = AsyncMock(return_value=[])
+    assert asyncio.run(bot._reconcile_demo_positions(fake_app)) == 1
+    first_msg = fake_app.bot.send_message.call_args.kwargs["text"]
+    assert "Takipsiz Demo Pozisyon" in first_msg and "SL YOK" in first_msg
+    assert asyncio.run(bot._reconcile_demo_positions(fake_app)) == 0
+
+    # 2. KRİTİK replace_stop_loss error sends 🚨 Telegram alert
+    sig = SetupSignal(
+        symbol="SOL/USDT:USDT", direction="LONG", setup_type="BB_SQUEEZE_BO", setup_name_tr="t", signal_tf="1h",
+        score=82, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
+        signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
+        rsi14_5m=50.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
+    )
+    plan, _ = build_trade_plan(sig, s)
+    assert plan is not None
+    created = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 10, 8, 5, tzinfo=timezone.utc)
+    sid = bot.journal.add_signal(plan, created_at=created)
+    bot.journal.update_signal_meta(
+        sid, {"demo": True, "demo_sl_id": "sl0", "demo_sl_price": 98.0, "demo_avg_price": 100.0}
+    )
+    bot.demo.fetch_account_snapshot = AsyncMock(
+        return_value=DemoAccountSnapshot(
+            5001.2, 4990.0, [DemoPosition("SOL/USDT:USDT", "LONG", 0.5, 100.0, 102.4, 1.2, 10, "isolated")], 0, 2
+        )
+    )
+    bot.demo.fetch_symbol_open_trigger_orders = AsyncMock(
+        return_value=[{"id": "sl0", "info": {"orderType": "STOP_MARKET"}}, {"id": "tp0", "info": {"orderType": "TAKE_PROFIT_MARKET"}}]
+    )
+    bot.demo.replace_stop_loss = AsyncMock(return_value=(False, "", "KRİTİK: Eski SL iptal edildi, yeni kurulamadı!"))
+    fake_app.bot.send_message.reset_mock()
+    asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now))
+    sent_texts = [c.kwargs["text"] for c in fake_app.bot.send_message.call_args_list]
+    assert any("KRİTİK" in t and "🚨" in t for t in sent_texts)
+
+
+def test_simulate_portfolio_unlimited_caps() -> None:
+    from src.backtest.runner import BacktestReport, BacktestTrade, simulate_portfolio_equity
+
+    t0 = pd.Timestamp("2026-12-10 08:00:00+00:00")
+    trades = [
+        BacktestTrade(
+            symbol=f"C{i}/USDT:USDT",
+            entry_time=t0,
+            exit_time=t0 + pd.Timedelta(hours=2),
+            direction="LONG",
+            setup_type="BB_SQUEEZE_BO",
+            score=80,
+            entry_price=100.0,
+            sl=98.0,
+            tp1=106.0,
+            tp2=106.0,
+            tp3=106.0,
+            outcome="TP1",
+            realized_r=1.0,
+            is_first_half=True,
+        )
+        for i in range(4)
+    ]
+    rep = BacktestReport(symbol="MULTI", bars_5m=100, trades=trades, total_trades=4)
+    pf = simulate_portfolio_equity([rep], initial_equity=100.0, risk_pct=1.0, max_open=0, max_same_dir=0)
+    assert pf["taken_trades"] == 4 and pf["skipped_corr"] == 0 and pf["final_equity"] > 100.0

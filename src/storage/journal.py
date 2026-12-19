@@ -581,7 +581,7 @@ class SignalJournal:
         eq_usdt = initial_equity
         peak_usdt = initial_equity
         max_dd_usdt = 0.0
-        for r in closed_rows:
+        for r in sorted(closed_rows, key=lambda x: (str(x.get("closed_at") or ""), int(x["id"]))):
             r_val = float(r["realized_r"])
             u_val = float(r["realized_usdt"]) if float(r["realized_usdt"]) != 0.0 or r_val == 0.0 else r_val * float(r["risk_usdt"])
             eq_r += r_val
@@ -593,7 +593,7 @@ class SignalJournal:
 
         today_r = 0.0
         today_pnl_usdt = 0.0
-        for r in closed_rows:
+        for r in sorted(closed_rows, key=lambda x: (str(x.get("closed_at") or ""), int(x["id"]))):
             try:
                 c_dt = datetime.fromisoformat(r["closed_at"]).astimezone(timezone.utc)
                 if c_dt.date() == today_date:
@@ -612,7 +612,7 @@ class SignalJournal:
                 open_risk_usdt += float(r["risk_usdt"]) * 0.6 * 0.35
 
         by_setup: dict[str, dict[str, Any]] = {}
-        for r in closed_rows:
+        for r in sorted(closed_rows, key=lambda x: (str(x.get("closed_at") or ""), int(x["id"]))):
             st = r["setup_type"]
             b = by_setup.setdefault(st, {"total": 0, "wins": 0, "total_r": 0.0, "pnl_usdt": 0.0})
             r_val = float(r["realized_r"])

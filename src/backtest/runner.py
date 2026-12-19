@@ -406,7 +406,7 @@ def simulate_portfolio_equity(
         active = [a for a in active if a[0] > t.entry_time]
 
         same_dir = sum(1 for a in active if a[1] == t.direction)
-        if len(active) >= max_open or same_dir >= max_same_dir:
+        if (max_open > 0 and len(active) >= max_open) or (max_same_dir > 0 and same_dir >= max_same_dir):
             skipped_corr += 1
             continue
 

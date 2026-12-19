@@ -249,3 +249,98 @@ def test_replace_stop_loss_restores_old_sl_on_failure() -> None:
         ex.replace_stop_loss("SOL/USDT:USDT", "LONG", 99.5, old_sl_id="50", old_sl_price=98.0)
     )
     assert not ok2 and rest_id2 == "" and "KRİTİK" in err2
+
+
+def test_open_plan_emergency_flattens_on_unexpected_exception_after_entry() -> None:
+    class _CrashAfterEntry(_FakeDemoExchange):
+        async def fetch_ticker(self, symbol: str) -> dict[str, Any]:
+            # First call returns mark price before entry; second call (after market entry) crashes
+            if any(o["type"] == "market" for o in self.orders_created):
+                raise RuntimeError("Transient network drop after entry")
+            return {"last": self.demo_price, "mark": self.demo_price}
+
+    ex = BinanceDemoExecutor("k", "s", allowed_user_ids={1})
+    asyncio.run(ex.close())
+    fake = _CrashAfterEntry(demo_price=100.0)
+    ex.exchange = fake  # type: ignore[assignment]
+
+    res = asyncio.run(ex.open_plan(_sample_plan("SOL/USDT:USDT", "LONG", notional=100.0), client_tag="t"))
+    assert res.ok is False and res.emergency_closed is True
+    assert fake.positions == []
+    assert fake.orders_created[-1]["params"].get("reduceOnly") is True
+
+
+def test_replace_stop_loss_cancels_stale_stop_orders_when_old_id_empty() -> None:
+    class _StaleStopExchange(_FakeDemoExchange):
+        def __init__(self) -> None:
+            super().__init__(demo_price=103.0)
+            self.positions = [{"symbol": "SOL/USDT:USDT", "side": "long", "contracts": 1.0}]
+            self.cancelled_ids: list[str] = []
+
+        async def fetch_open_orders(self, symbol: str | None = None, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            if (params or {}).get("trigger"):
+                return [
+                    {"id": "stale_sl_77", "info": {"orderType": "STOP_MARKET", "algoId": "stale_sl_77"}},
+                    {"id": "keep_tp_88", "info": {"orderType": "TAKE_PROFIT_MARKET", "algoId": "keep_tp_88"}},
+                ]
+            return []
+
+        async def cancel_order(self, order_id: str, symbol: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            self.cancelled_ids.append(order_id)
+            return {"id": order_id}
+
+    ex = BinanceDemoExecutor("k", "s", allowed_user_ids={1})
+    asyncio.run(ex.close())
+    fake = _StaleStopExchange()
+    ex.exchange = fake  # type: ignore[assignment]
+
+    ok, new_id, err = asyncio.run(ex.replace_stop_loss("SOL/USDT:USDT", "LONG", 101.0, old_sl_id=""))
+    assert ok is True and new_id != "" and err == ""
+    assert fake.cancelled_ids == ["stale_sl_77"]
+
+
+def test_kill_all_closes_first_keeps_sl_on_failure_and_uses_raw_endpoints() -> None:
+    class _RawKillExchange(_FakeDemoExchange):
+        def __init__(self) -> None:
+            super().__init__(demo_price=100.0)
+            self.markets = {
+                "SOL/USDT:USDT": {"id": "SOLUSDT", "limits": {"cost": {"min": 5.0}, "amount": {"min": 0.1}}},
+                "ETH/USDT:USDT": {"id": "ETHUSDT", "limits": {"cost": {"min": 20.0}, "amount": {"min": 0.001}}},
+            }
+            self.markets_by_id = {
+                "SOLUSDT": [{"symbol": "SOL/USDT:USDT"}],
+                "ETHUSDT": [{"symbol": "ETH/USDT:USDT"}],
+            }
+            self.positions = [
+                {"symbol": "SOL/USDT:USDT", "side": "long", "contracts": 1.0},
+                {"symbol": "ETH/USDT:USDT", "side": "short", "contracts": 0.5},
+            ]
+            self.raw_calls: list[str] = []
+
+        async def fapiPrivateGetOpenOrders(self, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.raw_calls.append("openOrders")
+            return []
+
+        async def fapiPrivateGetOpenAlgoOrders(self, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.raw_calls.append("openAlgoOrders")
+            return [{"symbol": "SOLUSDT"}, {"symbol": "ETHUSDT"}]
+
+        async def fetch_open_orders(self, symbol: str | None = None, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            raise AssertionError("kill_all must not call symbol-less fetch_open_orders when raw endpoints exist")
+
+        async def create_order(self, symbol, order_type, side, amount, price=None, params=None):
+            if symbol == "ETH/USDT:USDT" and order_type == "market":
+                raise RuntimeError("Simulated close failure")
+            return await super().create_order(symbol, order_type, side, amount, price, params)
+
+    ex = BinanceDemoExecutor("k", "s", allowed_user_ids={1})
+    asyncio.run(ex.close())
+    fake = _RawKillExchange()
+    ex.exchange = fake  # type: ignore[assignment]
+
+    out = asyncio.run(ex.kill_all())
+    assert fake.raw_calls == ["openOrders", "openAlgoOrders"]
+    assert out["closed_positions"] == ["SOL/USDT:USDT"]
+    assert out["failed_positions"] == ["ETH/USDT:USDT"]
+    cancelled_syms = {sym for sym, _ in fake.cancel_all_calls}
+    assert cancelled_syms == {"SOL/USDT:USDT"}

@@ -35,10 +35,29 @@ def render_signal_chart(df: pd.DataFrame, plan: TradePlan) -> BytesIO:
             mpf.make_addplot(plot_df["vwap"], color="#f59e0b", width=1.2, linestyle="--"),
         ]
 
-    line_prices = [plan.stop_loss, plan.entry_price, plan.tp1, plan.tp2, plan.tp3]
-    line_colors = ["#ef4444", "#e5e7eb", "#22c55e", "#10b981", "#059669"]
-    line_styles = ["-", "--", ":", ":", "-."]
-    line_widths = [1.4, 1.2, 1.1, 1.2, 1.2]
+    is_single_tp = plan.exit_mode in ("TBE", "FIXED") or (plan.tp_weights[1] <= 0 and plan.tp_weights[2] <= 0)
+    if is_single_tp:
+        line_prices = [plan.stop_loss, plan.entry_price, plan.tp1]
+        line_colors = ["#ef4444", "#e5e7eb", "#22c55e"]
+        line_styles = ["-", "--", "-"]
+        line_widths = [1.4, 1.2, 1.3]
+        tp_labels: list[tuple[str, float, str]] = [("TP", plan.tp1, "#22c55e")]
+        if plan.exit_mode == "TBE" and plan.be_trigger_price > 0:
+            line_prices.append(plan.be_trigger_price)
+            line_colors.append("#f59e0b")
+            line_styles.append(":")
+            line_widths.append(1.1)
+            tp_labels.append(("+1R Kilit", plan.be_trigger_price, "#f59e0b"))
+    else:
+        line_prices = [plan.stop_loss, plan.entry_price, plan.tp1, plan.tp2, plan.tp3]
+        line_colors = ["#ef4444", "#e5e7eb", "#22c55e", "#10b981", "#059669"]
+        line_styles = ["-", "--", ":", ":", "-."]
+        line_widths = [1.4, 1.2, 1.1, 1.2, 1.2]
+        tp_labels = [
+            ("TP1", plan.tp1, "#22c55e"),
+            ("TP2", plan.tp2, "#10b981"),
+            ("TP3", plan.tp3, "#059669"),
+        ]
     extra_labels: list[tuple[str, float, str]] = []
     if plan.entry_price > 0:
         if plan.liq_trap_price and 0.85 * plan.entry_price <= plan.liq_trap_price <= 1.15 * plan.entry_price:
@@ -91,10 +110,7 @@ def render_signal_chart(df: pd.DataFrame, plan: TradePlan) -> BytesIO:
     levels = [
         ("SL", plan.stop_loss, "#ef4444"),
         ("Giriş", plan.entry_price, "#e5e7eb"),
-        ("TP1", plan.tp1, "#22c55e"),
-        ("TP2", plan.tp2, "#10b981"),
-        ("TP3", plan.tp3, "#059669"),
-    ] + extra_labels
+    ] + tp_labels + extra_labels
     for label, price, color in levels:
         ax_main.text(
             x_pos + 0.4,

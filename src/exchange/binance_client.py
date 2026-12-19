@@ -65,7 +65,11 @@ class BinanceFuturesClient:
 
     async def connect(self) -> None:
         if not self._markets_loaded:
-            await self.exchange.load_markets()
+            try:
+                await self.exchange.load_markets()
+            except (ccxt.NetworkError, ccxt.RequestTimeout):
+                await asyncio.sleep(1.0)
+                await self.exchange.load_markets()
             self._markets_loaded = True
 
     async def close(self) -> None:
@@ -226,10 +230,18 @@ class BinanceFuturesClient:
         if not mkt or not self._is_active_usdt_perp(mkt):
             return None
         market_id = str(mkt.get("id", ""))
-        ticker_task = self.exchange.fetch_ticker(symbol)
-        prem_task = self.exchange.fapiPublicGetPremiumIndex({"symbol": market_id})
-        book_task = self.exchange.fapiPublicGetTickerBookTicker({"symbol": market_id})
-        ticker, prem, book = await asyncio.gather(ticker_task, prem_task, book_task)
+        async def _snap_calls() -> tuple[Any, Any, Any]:
+            return await asyncio.gather(
+                self.exchange.fetch_ticker(symbol),
+                self.exchange.fapiPublicGetPremiumIndex({"symbol": market_id}),
+                self.exchange.fapiPublicGetTickerBookTicker({"symbol": market_id}),
+            )
+
+        try:
+            ticker, prem, book = await _snap_calls()
+        except (ccxt.NetworkError, ccxt.RequestTimeout):
+            await asyncio.sleep(1.0)
+            ticker, prem, book = await _snap_calls()
 
         last_price = float(ticker.get("last") or ticker.get("close") or 0.0)
         mark_price = float(prem.get("markPrice") or last_price)
