@@ -435,7 +435,7 @@ class ScalpTelegramBot:
         if any(r["symbol"] == plan.symbol for r in demo_open):
             return None, None, f"{plan.symbol} için zaten açık bir demo pozisyon var."
 
-        if bud["eff_eq"] <= bud["reserve_floor"]:
+        if bud["reserve_pct"] > 0 and bud["eff_eq"] <= bud["reserve_floor"]:
             return (
                 None,
                 None,
@@ -443,38 +443,41 @@ class ScalpTelegramBot:
             )
 
         if self.settings.be_exempt_from_quota:
-            hard_cap = self.settings.max_open_positions + 2
-            if len(demo_open) >= hard_cap:
-                return None, None, f"Toplam açık demo pozisyon sert tavanı dolu ({len(demo_open)}/{hard_cap})."
+            if self.settings.max_open_positions > 0:
+                hard_cap = self.settings.max_open_positions + 2
+                if len(demo_open) >= hard_cap:
+                    return None, None, f"Toplam açık demo pozisyon sert tavanı dolu ({len(demo_open)}/{hard_cap})."
             quota_pool = [r for r in demo_open if r.get("status") not in ("BE_TRAIL", "TP2_BE")]
         else:
             quota_pool = demo_open
 
-        if len(quota_pool) >= self.settings.max_open_positions:
+        if self.settings.max_open_positions > 0 and len(quota_pool) >= self.settings.max_open_positions:
             return None, None, f"Maks açık demo pozisyon kotası dolu ({len(quota_pool)}/{self.settings.max_open_positions})."
         same_dir = sum(1 for r in quota_pool if r["direction"] == plan.direction)
-        if same_dir >= self.settings.max_same_direction_positions:
+        if self.settings.max_same_direction_positions > 0 and same_dir >= self.settings.max_same_direction_positions:
             return None, None, f"Aynı yön demo ({plan.direction}) kotası dolu ({same_dir}/{self.settings.max_same_direction_positions})."
 
-        if bud["used_margin"] + plan.margin_usdt > bud["deployable_margin"]:
+        if bud["reserve_pct"] > 0 and bud["used_margin"] + plan.margin_usdt > bud["deployable_margin"]:
             return (
                 None,
                 None,
-                f"%30 nakit tamponu kilidi: Kullanılan teminat (${bud['used_margin']:.1f} + ${plan.margin_usdt:.1f}) "
+                f"%{int(bud['reserve_pct']*100)} nakit tamponu kilidi: Kullanılan teminat (${bud['used_margin']:.1f} + ${plan.margin_usdt:.1f}) "
                 f"> kullanılabilir sınır (${bud['deployable_margin']:.1f} | dokunulmaz: ${bud['reserve_floor']:.1f}).",
             )
 
-        max_open_risk_u = bud["eff_eq"] * (max(1.0, float(self.settings.max_open_risk_pct)) / 100.0)
-        if bud["open_risk_usdt"] + plan.risk_usdt > max_open_risk_u + 1e-6:
-            return (
-                None,
-                None,
-                f"Açık risk bütçesi dolu (${bud['open_risk_usdt']:.2f} + ${plan.risk_usdt:.2f} > ${max_open_risk_u:.2f}).",
-            )
+        if self.settings.max_open_risk_pct > 0:
+            max_open_risk_u = bud["eff_eq"] * (float(self.settings.max_open_risk_pct) / 100.0)
+            if bud["open_risk_usdt"] + plan.risk_usdt > max_open_risk_u + 1e-6:
+                return (
+                    None,
+                    None,
+                    f"Açık risk bütçesi dolu (${bud['open_risk_usdt']:.2f} + ${plan.risk_usdt:.2f} > ${max_open_risk_u:.2f}).",
+                )
 
-        pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
-        if pf["today_r"] <= -self.settings.daily_loss_limit_r:
-            return None, None, f"Günlük zarar devre kesicisi aktif (Bugün {pf['today_r']:+.2f}R <= -{self.settings.daily_loss_limit_r:.1f}R)."
+        if self.settings.daily_loss_limit_r > 0:
+            pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
+            if pf["today_r"] <= -self.settings.daily_loss_limit_r:
+                return None, None, f"Günlük zarar devre kesicisi aktif (Bugün {pf['today_r']:+.2f}R <= -{self.settings.daily_loss_limit_r:.1f}R)."
 
         tag = f"{_short_sym(plan.symbol)}"
         res = await self.demo.open_plan(plan, client_tag=tag)
@@ -839,7 +842,7 @@ class ScalpTelegramBot:
             f"• Aktif kurulumlar: <b>{self._active_setups_label()}</b>\n"
             f"• 1s Alpha: <b>Asya 07–16 UTC | Sıkışma/RSI/OI 7/24</b> (Cool-down: {self.settings.auto_scan_cooldown_1h_hours}s)\n"
             f"• Kasa / Risk: <b>${self.settings.account_equity_usdt:,.1f}</b> / <b>%{self.settings.risk_per_trade_pct:.2f}</b>\n"
-            f"• Açık pozisyon: <b>Demo {demo_cnt}/{self.settings.max_open_positions}</b> | Kağıt {paper_cnt} (yön maks {self.settings.max_same_direction_positions})\n"
+            f"• Açık pozisyon: <b>Demo {demo_cnt}/{self.settings.max_open_positions if self.settings.max_open_positions > 0 else '∞'}</b> | Kağıt {paper_cnt} (yön maks {self.settings.max_same_direction_positions if self.settings.max_same_direction_positions > 0 else '∞'})\n"
             f"• Canlı Liq WS: {ws_tr} | Heatmap önbellek: {hm_tr}\n"
             f"• Demo Yürütme: <b>{html.escape(self._demo_status_label())}</b>\n"
             f"• Son oto-tarama: {html.escape(self._last_scan_summary)}",
@@ -898,7 +901,11 @@ class ScalpTelegramBot:
             return
 
         pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
-        cb_tr = "🔴 TETİKLENDİ" if pf["today_r"] <= -self.settings.daily_loss_limit_r else "🟢 Normal"
+        if self.settings.daily_loss_limit_r > 0:
+            cb_tr = "🔴 TETİKLENDİ" if pf["today_r"] <= -self.settings.daily_loss_limit_r else "🟢 Normal"
+            cb_line = f"• Devre kesici (Bugün {pf['today_r']:+.2f}R / -{self.settings.daily_loss_limit_r:.1f}R): {cb_tr}"
+        else:
+            cb_line = f"• Devre kesici: ⚪ Sınırsız (Bugün {pf['today_r']:+.2f}R)"
         bud = self._demo_budget_state()
         d_open = bud["demo_open"]
         d_pool = [r for r in d_open if r.get("status") not in ("BE_TRAIL", "TP2_BE")] if self.settings.be_exempt_from_quota else d_open
@@ -906,16 +913,23 @@ class ScalpTelegramBot:
         d_long = sum(1 for r in d_pool if r["direction"] == "LONG")
         d_short = sum(1 for r in d_pool if r["direction"] == "SHORT")
         be_txt = f" | BE korumalı: <b>{d_be}</b>" if d_be else ""
-        max_or_u = bud["eff_eq"] * (self.settings.max_open_risk_pct / 100.0)
+        cap_tot = str(self.settings.max_open_positions) if self.settings.max_open_positions > 0 else "∞"
+        cap_dir = str(self.settings.max_same_direction_positions) if self.settings.max_same_direction_positions > 0 else "∞"
+        or_lim = f"/${bud['eff_eq'] * (self.settings.max_open_risk_pct / 100.0):,.2f}" if self.settings.max_open_risk_pct > 0 else "/∞"
+        res_txt = (
+            f"%{int(bud['reserve_pct']*100)} (${bud['reserve_floor']:,.1f} dokunulmaz)"
+            if bud["reserve_pct"] > 0
+            else "Kapalı (Serbest)"
+        )
         lines = [
             f"🧪 <b>Binance Demo Hesabı</b> ({html.escape(self._demo_status_label())})",
             f"• Uç nokta: <code>demo-fapi.binance.com</code> (mainnet kilitli)",
             f"• Toplam USDT: <b>${snap.usdt_total:,.2f}</b> | Serbest: <b>${snap.usdt_free:,.2f}</b>",
             f"• Boyutlandırma kasası: <b>${self.settings.account_equity_usdt:,.1f}</b> (Efektif: <b>${bud['eff_eq']:,.2f}</b> | Risk: <b>%{self.settings.risk_per_trade_pct:.2f}</b>)",
-            f"• Nakit Tamponu (%{int(bud['reserve_pct']*100)}): <b>${bud['reserve_floor']:,.1f}</b> dokunulmaz | Marjin: <b>${bud['used_margin']:,.1f}/${bud['deployable_margin']:,.1f}</b> | Açık Risk: <b>${bud['open_risk_usdt']:,.2f}/${max_or_u:,.2f}</b>",
-            f"• Demo kota (1A): <b>{len(d_pool)}/{self.settings.max_open_positions}</b> (LONG <b>{d_long}/{self.settings.max_same_direction_positions}</b> | SHORT <b>{d_short}/{self.settings.max_same_direction_positions}</b>){be_txt}",
+            f"• Tampon: <b>{res_txt}</b> | Marjin: <b>${bud['used_margin']:,.1f}</b> | Açık Risk: <b>${bud['open_risk_usdt']:,.2f}{or_lim}</b>",
+            f"• Demo kota: <b>{len(d_pool)}/{cap_tot}</b> (LONG <b>{d_long}/{cap_dir}</b> | SHORT <b>{d_short}/{cap_dir}</b>){be_txt}",
             f"• Açık emir: {snap.open_orders_count} normal | {snap.open_trigger_orders_count} SL/TP",
-            f"• Devre kesici (Bugün {pf['today_r']:+.2f}R / -{self.settings.daily_loss_limit_r:.1f}R): {cb_tr}",
+            cb_line,
         ]
         if snap.positions:
             lines.append("\n<b>Açık Demo Pozisyonlar:</b>")
@@ -1392,15 +1406,15 @@ class ScalpTelegramBot:
                 sig_id = self.journal.add_signal(plan, decision="APPROVED")
                 warn = ""
                 same_dir_count = sum(1 for r in open_now if r["direction"] == plan.direction)
-                if same_dir_count >= self.settings.max_same_direction_positions:
+                if self.settings.max_same_direction_positions > 0 and same_dir_count >= self.settings.max_same_direction_positions:
                     warn += (
                         f"\n⚠️ <i>Korelasyon uyarısı: Aynı yönde ({plan.direction}) {same_dir_count + 1} açık pozisyon oldu "
                         f"(önerilen maks: {self.settings.max_same_direction_positions}).</i>"
                     )
-                if len(open_now) >= self.settings.max_open_positions:
+                if self.settings.max_open_positions > 0 and len(open_now) >= self.settings.max_open_positions:
                     warn += f"\n⚠️ <i>Not: Açık pozisyon sayısı {len(open_now) + 1} oldu (önerilen maks: {self.settings.max_open_positions}).</i>"
                 pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
-                if pf["today_r"] <= -self.settings.daily_loss_limit_r:
+                if self.settings.daily_loss_limit_r > 0 and pf["today_r"] <= -self.settings.daily_loss_limit_r:
                     warn += f"\n⚠️ <i>Günlük zarar limiti aşıldı: Bugün {pf['today_r']:+.2f}R.</i>"
                 card = format_signal_card_tr(plan, self.client.format_price, self.client.format_amount)
                 try:
@@ -1774,7 +1788,7 @@ class ScalpTelegramBot:
                     open_symbols = {r["symbol"] for r in open_rows}
                 pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
                 loss_warn = ""
-                if pf["today_r"] <= -self.settings.daily_loss_limit_r:
+                if self.settings.daily_loss_limit_r > 0 and pf["today_r"] <= -self.settings.daily_loss_limit_r:
                     loss_warn = (
                         f"\n⚠️ <i>Günlük zarar limiti uyarısı: Bugün {pf['today_r']:+.2f}R "
                         f"({pf['today_pnl_usdt']:+.2f}$)</i>"

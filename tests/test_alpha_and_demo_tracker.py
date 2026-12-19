@@ -380,3 +380,46 @@ def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
     bot.journal.close_signal_exact(sid_big, "SL", -72.0)
     sid_flr, _, err_flr = asyncio.run(bot._execute_demo_entry(_mk_plan("S4/USDT:USDT", "SHORT")))  # type: ignore[arg-type]
     assert sid_flr is None and "taban" in err_flr.lower()
+
+
+def test_unlimited_demo_mode_allows_multiple_symbols_but_blocks_duplicate(tmp_path: Path) -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+    from src.exchange.demo_executor import DemoExecutionResult, DemoOrderReceipt
+
+    s = Settings(
+        db_path=str(tmp_path / "u.db"),
+        telegram_allowed_user_ids="123",
+        binance_demo_api_key="k",
+        binance_demo_api_secret="sec",
+        account_equity_usdt=100.0,
+        risk_per_trade_pct=1.0,
+    )
+    assert s.max_open_positions == 0 and s.max_same_direction_positions == 0
+    assert s.margin_reserve_pct == 0.0 and s.max_open_risk_pct == 0.0 and s.daily_loss_limit_r == 0.0
+
+    bot = ScalpTelegramBot(s)
+    def _mk(sym: str) -> object:
+        sig = SetupSignal(
+            symbol=sym, direction="LONG", setup_type="BB_SQUEEZE_BO", setup_name_tr="t", signal_tf="1h",
+            score=80, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
+            signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
+            rsi14_5m=50.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
+        )
+        plan, _ = build_trade_plan(sig, s)
+        assert plan is not None
+        return plan
+
+    for i in range(8):
+        sym = f"C{i}/USDT:USDT"
+        bot.demo.open_plan = AsyncMock(
+            return_value=DemoExecutionResult(
+                ok=True,
+                receipt=DemoOrderReceipt(sym, "LONG", f"e{i}", 0.5, 100.0, f"sl{i}", 98.0, [f"tp{i}"], 20, 50.0),
+            )
+        )
+        sid, rc, err = asyncio.run(bot._execute_demo_entry(_mk(sym)))  # type: ignore[arg-type]
+        assert err == "" and sid is not None and rc is not None
+
+    # Duplicate same symbol must still be blocked
+    sid_dup, _, err_dup = asyncio.run(bot._execute_demo_entry(_mk("C0/USDT:USDT")))  # type: ignore[arg-type]
+    assert sid_dup is None and "zaten açık" in err_dup.lower()
