@@ -231,6 +231,17 @@ class BinanceDemoExecutor:
             if m.get("swap") and m.get("quote") == "USDT" and m.get("active")
         }
 
+    @staticmethod
+    def _infer_leverage(pos: dict[str, Any], info: dict[str, Any]) -> int:
+        raw = pos.get("leverage") or info.get("leverage")
+        if raw:
+            return max(1, int(round(float(raw))))
+        notional = abs(float(pos.get("notional") or info.get("notional") or 0.0))
+        init_m = float(pos.get("initialMargin") or info.get("positionInitialMargin") or info.get("initialMargin") or 0.0)
+        if notional > 0 and init_m > 0:
+            return max(1, int(round(notional / init_m)))
+        return 1
+
     async def _get_position_info(self, symbol: str) -> tuple[float, str, float, int]:
         """Returns (abs_contracts, 'LONG'|'SHORT'|'', entry_price, leverage). Caller holds self._lock."""
         positions = await self.exchange.fetch_positions([symbol])
@@ -247,8 +258,7 @@ class BinanceDemoExecutor:
                 amt = float(info.get("positionAmt") or 0.0)
                 direction = "LONG" if amt > 0 else "SHORT"
             entry_px = float(pos.get("entryPrice") or info.get("entryPrice") or 0.0)
-            lev_raw = pos.get("leverage") or info.get("leverage") or 1
-            lev = max(1, int(float(lev_raw)))
+            lev = self._infer_leverage(pos, info)
             return contracts, direction, entry_px, lev
         return 0.0, "", 0.0, 1
 
@@ -283,7 +293,8 @@ class BinanceDemoExecutor:
                     return 0
             return await self._cancel_symbol_orders_unlocked(symbol)
 
-    async def fetch_symbol_open_trigger_orders(self, symbol: str) -> list[dict[str, Any]]:
+    async def fetch_symbol_open_trigger_orders(self, symbol: str) -> list[dict[str, Any]] | None:
+        """Returns open trigger/algo orders for symbol, or None on transient fetch error."""
         self._assert_demo_only()
         async with self._lock:
             if not self._markets_loaded:
@@ -293,7 +304,7 @@ class BinanceDemoExecutor:
                 res = await self.exchange.fetch_open_orders(symbol, params={"trigger": True})
                 return res if isinstance(res, list) else []
             except Exception:
-                return []
+                return None
 
     async def ensure_stop_loss(
         self,
@@ -731,7 +742,6 @@ class BinanceDemoExecutor:
                 info = p.get("info") if isinstance(p.get("info"), dict) else {}
                 side_raw = str(p.get("side") or "").lower()
                 direction = "LONG" if side_raw == "long" else "SHORT"
-                lev_raw = p.get("leverage") or info.get("leverage") or 1
                 positions.append(
                     DemoPosition(
                         symbol=str(p.get("symbol") or ""),
@@ -740,23 +750,24 @@ class BinanceDemoExecutor:
                         entry_price=float(p.get("entryPrice") or info.get("entryPrice") or 0.0),
                         mark_price=float(p.get("markPrice") or info.get("markPrice") or 0.0),
                         unrealized_pnl=float(p.get("unrealizedPnl") or info.get("unRealizedProfit") or 0.0),
-                        leverage=max(1, int(float(lev_raw))),
+                        leverage=self._infer_leverage(p, info),
                         margin_mode=str(p.get("marginMode") or info.get("marginType") or "isolated"),
                     )
                 )
 
             reg_cnt = 0
             trg_cnt = 0
-            try:
-                reg = await self.exchange.fetch_open_orders()
-                reg_cnt = len(reg) if isinstance(reg, list) else 0
-            except Exception:
-                pass
-            try:
-                trg = await self.exchange.fetch_open_orders(params={"trigger": True})
-                trg_cnt = len(trg) if isinstance(trg, list) else 0
-            except Exception:
-                pass
+            for pos_item in positions:
+                try:
+                    reg = await self.exchange.fetch_open_orders(pos_item.symbol)
+                    reg_cnt += len(reg) if isinstance(reg, list) else 0
+                except Exception:
+                    pass
+                try:
+                    trg = await self.exchange.fetch_open_orders(pos_item.symbol, params={"trigger": True})
+                    trg_cnt += len(trg) if isinstance(trg, list) else 0
+                except Exception:
+                    pass
 
             return DemoAccountSnapshot(
                 usdt_total=total,

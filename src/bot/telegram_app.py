@@ -1385,10 +1385,11 @@ class ScalpTelegramBot:
     @staticmethod
     def _has_stop_loss_order(trigger_orders: list[dict[str, Any]], expected_sl_id: str) -> bool:
         for o in trigger_orders:
-            oid = str(o.get("id") or (o.get("info") or {}).get("algoId") or (o.get("info") or {}).get("orderId") or "")
+            info = o.get("info") if isinstance(o.get("info"), dict) else {}
+            oid = str(o.get("id") or info.get("algoId") or info.get("orderId") or "")
             if expected_sl_id and oid == expected_sl_id:
                 return True
-            otype = str(o.get("type") or (o.get("info") or {}).get("orderType") or (o.get("info") or {}).get("type") or "").upper()
+            otype = str(info.get("orderType") or o.get("type") or info.get("type") or "").upper()
             if "STOP" in otype and "TAKE_PROFIT" not in otype:
                 return True
         return False
@@ -1498,7 +1499,7 @@ class ScalpTelegramBot:
             if age_sec >= 90:
                 trg_orders = await self.demo.fetch_symbol_open_trigger_orders(sym)
                 exp_sl_id = str(meta.get("demo_sl_id") or "")
-                if not self._has_stop_loss_order(trg_orders, exp_sl_id):
+                if trg_orders is not None and not self._has_stop_loss_order(trg_orders, exp_sl_id):
                     want_sl = float(meta.get("demo_sl_price") or r["sl"])
                     ok_r, new_id, placed_px, err_r = await self.demo.ensure_stop_loss(
                         sym, direction, want_sl, pos.contracts, client_tag=f"slr{sig_id}"
