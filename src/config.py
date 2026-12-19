@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     signal_expiry_hours_tbe: int = 48
     tbe_be_trigger_r: float = 1.0
     tbe_tp_r: float = 3.0
+    enable_profit_lock_trailing: bool = True
 
     db_path: str = "data/signals.db"
     ohlcv_cache_ttl_sec: int = 30

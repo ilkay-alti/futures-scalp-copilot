@@ -254,6 +254,7 @@ def test_reconcile_demo_positions_protects_sl_moves_be_and_settles_exact(tmp_pat
         binance_demo_api_secret="sec",
         account_equity_usdt=100.0,
         risk_per_trade_pct=1.0,
+        enable_profit_lock_trailing=False,
     )
     bot = ScalpTelegramBot(s)
     bot._known_chats = {123}
@@ -285,16 +286,20 @@ def test_reconcile_demo_positions_protects_sl_moves_be_and_settles_exact(tmp_pat
     )
     bot.demo.fetch_symbol_open_trigger_orders = AsyncMock(return_value=[])
     bot.demo.ensure_stop_loss = AsyncMock(return_value=(True, "sl_restored", 98.0, ""))
+    bot.demo.ensure_take_profit = AsyncMock(return_value=(True, "tp_restored", 106.0, ""))
     bot.demo.cancel_symbol_orders = AsyncMock(return_value=0)
     bot.client.fetch_ohlcv_df = AsyncMock(return_value=pd.DataFrame())
 
     upd1 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now))
-    assert upd1 == 1
+    assert upd1 == 2
     bot.demo.ensure_stop_loss.assert_awaited_once()
+    bot.demo.ensure_take_profit.assert_awaited_once()
     bot.demo.cancel_symbol_orders.assert_not_called()
 
     # 2. Closed 1h bar hit +1R (102.0) and closed above BE -> must move SL to BE_TRAIL
-    bot.demo.fetch_symbol_open_trigger_orders = AsyncMock(return_value=[{"id": "sl_restored", "type": "STOP_MARKET"}])
+    bot.demo.fetch_symbol_open_trigger_orders = AsyncMock(
+        return_value=[{"id": "sl_restored", "info": {"orderType": "STOP_MARKET"}}, {"id": "tp_restored", "info": {"orderType": "TAKE_PROFIT_MARKET"}}]
+    )
     bot.demo.replace_stop_loss = AsyncMock(return_value=(True, "sl_be", ""))
     idx1h = pd.date_range("2026-12-10 08:00:00+00:00", periods=2, freq="1h", tz="UTC")
     df1h = pd.DataFrame(
@@ -423,3 +428,76 @@ def test_unlimited_demo_mode_allows_multiple_symbols_but_blocks_duplicate(tmp_pa
     # Duplicate same symbol must still be blocked
     sid_dup, _, err_dup = asyncio.run(bot._execute_demo_entry(_mk("C0/USDT:USDT")))  # type: ignore[arg-type]
     assert sid_dup is None and "zaten açık" in err_dup.lower()
+
+
+def test_profit_lock_trailing_steps_up_and_never_moves_back(tmp_path: Path) -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+
+    s = Settings(
+        db_path=str(tmp_path / "tr.db"),
+        telegram_allowed_user_ids="123",
+        binance_demo_api_key="k",
+        binance_demo_api_secret="sec",
+        account_equity_usdt=100.0,
+        risk_per_trade_pct=1.0,
+        enable_profit_lock_trailing=True,
+    )
+    bot = ScalpTelegramBot(s)
+    bot._known_chats = {123}
+    bot.client.format_price = MagicMock(side_effect=lambda sym, px: f"{float(px):.4f}")
+
+    sig = SetupSignal(
+        symbol="ENA/USDT:USDT", direction="LONG", setup_type="BB_SQUEEZE_BO", setup_name_tr="t", signal_tf="1h",
+        score=82, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
+        signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
+        rsi14_5m=50.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
+    )
+    plan, _ = build_trade_plan(sig, s)
+    assert plan is not None
+    created = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 10, 8, 5, tzinfo=timezone.utc)
+    sig_id = bot.journal.add_signal(plan, created_at=created)
+    bot.journal.update_signal_meta(
+        sig_id,
+        {"demo": True, "demo_sl_id": "sl0", "demo_sl_price": 98.0, "demo_avg_price": 100.0, "demo_init_qty": 0.5},
+    )
+    fake_app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1))))
+    bot.demo.fetch_symbol_open_trigger_orders = AsyncMock(
+        return_value=[{"id": "sl0", "info": {"orderType": "STOP_MARKET"}}, {"id": "tp0", "info": {"orderType": "TAKE_PROFIT_MARKET"}}]
+    )
+
+    # 1. Mark reaches +1.15R (102.30) -> locks SL at +0.10R above BE (~100.33)
+    bot.demo.fetch_account_snapshot = AsyncMock(
+        return_value=DemoAccountSnapshot(
+            5001.0, 4990.0, [DemoPosition("ENA/USDT:USDT", "LONG", 0.5, 100.0, 102.30, 1.15, 10, "isolated")], 0, 2
+        )
+    )
+    bot.demo.replace_stop_loss = AsyncMock(return_value=(True, "sl1", ""))
+    u1 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now))
+    assert u1 == 1
+    sl1_px = bot.demo.replace_stop_loss.call_args[0][2]
+    assert sl1_px > 100.25 and sl1_px < 100.50
+    assert bot.journal.get_signal_by_id(sig_id)["status"] == "PROFIT_TRAIL"
+
+    # 2. Mark surges to +1.65R (103.30) -> steps SL up to +0.60R (~101.33)
+    bot.demo.fetch_account_snapshot = AsyncMock(
+        return_value=DemoAccountSnapshot(
+            5001.6, 4990.0, [DemoPosition("ENA/USDT:USDT", "LONG", 0.5, 100.0, 103.30, 1.65, 10, "isolated")], 0, 2
+        )
+    )
+    bot.demo.replace_stop_loss = AsyncMock(return_value=(True, "sl2", ""))
+    u2 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(minutes=1)))
+    assert u2 == 1
+    sl2_px = bot.demo.replace_stop_loss.call_args[0][2]
+    assert sl2_px > 101.25 and sl2_px < 101.50
+
+    # 3. Mark drops back to 102.00 -> SL must NEVER move down
+    bot.demo.fetch_account_snapshot = AsyncMock(
+        return_value=DemoAccountSnapshot(
+            5001.0, 4990.0, [DemoPosition("ENA/USDT:USDT", "LONG", 0.5, 100.0, 102.00, 1.0, 10, "isolated")], 0, 2
+        )
+    )
+    bot.demo.replace_stop_loss = AsyncMock(return_value=(True, "sl3", ""))
+    u3 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(minutes=2)))
+    assert u3 == 0
+    bot.demo.replace_stop_loss.assert_not_called()

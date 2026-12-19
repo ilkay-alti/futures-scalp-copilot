@@ -126,10 +126,11 @@ def test_journal_idempotent_multi_poll_and_sl(tmp_path: Path) -> None:
 def test_journal_approve_reject_manual_close_and_portfolio(tmp_path: Path) -> None:
     db_file = tmp_path / "portfolio.db"
     journal = SignalJournal(db_path=str(db_file))
-    t0 = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    t_now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    t0 = t_now.replace(hour=12, minute=0)
 
     # Rejected signal enters cooldown but must not enter open positions or PnL stats
-    rej_id = journal.add_signal(_sample_plan("BTC/USDT:USDT", "LONG"), created_at=t0, decision="REJECTED")
+    rej_id = journal.add_signal(_sample_plan("BTC/USDT:USDT", "LONG"), created_at=t_now, decision="REJECTED")
     assert rej_id > 0
     assert journal.has_recent_signal("BTC/USDT:USDT", minutes=30)
     assert journal.get_open_signals() == []

@@ -57,6 +57,7 @@ BOT_COMMANDS = [
 STATUS_LABELS_TR = {
     "OPEN": "AÇIK",
     "BE_TRAIL": "Başabaş Koruma (Stop → BE)",
+    "PROFIT_TRAIL": "Kârda İz Süren Stop",
     "TP1_TRAIL": "TP1 Alındı (Stop -0.35R)",
     "TP2_BE": "TP2 Alındı (Stop Başabaş)",
     "TP1": "Hedef (TP)",
@@ -1205,9 +1206,9 @@ class ScalpTelegramBot:
             except Exception:
                 meta = {}
             active_sl = float(r["sl"])
-            if r["status"] in ("TP1_TRAIL", "BE_TRAIL") and meta.get("demo_sl_price"):
+            if r["status"] in ("TP1_TRAIL", "BE_TRAIL", "PROFIT_TRAIL") and meta.get("demo_sl_price"):
                 active_sl = float(meta["demo_sl_price"])
-            elif r["status"] in ("TP1_TRAIL", "BE_TRAIL") and meta.get("sl_after_tp1") is not None:
+            elif r["status"] in ("TP1_TRAIL", "BE_TRAIL", "PROFIT_TRAIL") and meta.get("sl_after_tp1") is not None:
                 active_sl = float(meta["sl_after_tp1"])
             elif r["status"] == "TP2_BE":
                 cost = float(meta.get("round_trip_cost_pct", 0.0013))
@@ -1498,6 +1499,50 @@ class ScalpTelegramBot:
                 return True
         return False
 
+    @staticmethod
+    def _has_take_profit_order(trigger_orders: list[dict[str, Any]]) -> bool:
+        for o in trigger_orders:
+            info = o.get("info") if isinstance(o.get("info"), dict) else {}
+            otype = str(info.get("orderType") or o.get("type") or info.get("type") or "").upper()
+            if "TAKE_PROFIT" in otype:
+                return True
+        return False
+
+    @staticmethod
+    def _compute_profit_lock_sl(
+        direction: str,
+        entry: float,
+        orig_sl: float,
+        cost_pct: float,
+        peak_r: float,
+        mark_price: float,
+    ) -> tuple[float, float] | None:
+        """Stepped profit-lock + continuous trailing stop above +1.0R.
+        Returns (target_sl_price, locked_r) or None if peak_r < 1.0 or unsafe vs mark_price.
+        """
+        sl_dist = abs(entry - orig_sl)
+        if entry <= 0 or sl_dist <= 0 or peak_r < 1.0:
+            return None
+        if peak_r >= 3.0:
+            lock_r = peak_r - 1.0
+        elif peak_r >= 2.5:
+            lock_r = 1.70
+        elif peak_r >= 2.0:
+            lock_r = 1.15
+        elif peak_r >= 1.5:
+            lock_r = 0.60
+        else:
+            lock_r = 0.10
+        if direction == "LONG":
+            cand = entry * (1.0 + cost_pct) + lock_r * sl_dist
+            if mark_price > 0 and cand >= mark_price - 0.15 * sl_dist:
+                return None
+        else:
+            cand = max(1e-9, entry * (1.0 - cost_pct) - lock_r * sl_dist)
+            if mark_price > 0 and cand <= mark_price + 0.15 * sl_dist:
+                return None
+        return cand, lock_r
+
     async def _reconcile_demo_positions(self, app: Application, now_utc: datetime | None = None) -> int:
         """Tracks demo-backed signals strictly from Binance Demo exchange state (never mainnet OHLCV)."""
         if not (self.demo.is_configured and self.demo.has_allowed_users):
@@ -1624,8 +1669,75 @@ class ScalpTelegramBot:
                             f"🚨 <b>KRİTİK: Demo SL Eksik ve Kurulamadı (#{sig_id})</b>\n"
                             f"• <b>{html.escape(sym)}</b> ({direction}): <code>{html.escape(err_r)}</code>",
                         )
+                if trg_orders is not None and not self._has_take_profit_order(trg_orders) and float(r.get("tp1") or 0.0) > 0:
+                    ok_tp, tp_id, tp_px, _ = await self.demo.ensure_take_profit(
+                        sym, direction, float(r["tp1"]), pos.contracts, client_tag=f"tpr{sig_id}"
+                    )
+                    if ok_tp and tp_id:
+                        updates += 1
+                        self.journal.update_signal_meta(sig_id, {"demo_tp_ids": [tp_id]})
+                        await self._notify_targets(
+                            app,
+                            targets,
+                            f"🎯 <b>Eksik Demo TP Kuruldu (#{sig_id})</b>\n"
+                            f"• <b>{html.escape(sym)}</b> ({direction}) → <code>{self.client.format_price(sym, tp_px)}</code>",
+                        )
 
-            if exit_mode == "TBE" and r["status"] == "OPEN" and not meta.get("demo_be_moved"):
+            # Live profit-lock trailing stop (updates every 60s from Demo mark_price; locks profit from +1.0R upward)
+            if self.settings.enable_profit_lock_trailing and exit_mode in ("TBE", "FIXED"):
+                entry_v = float(meta.get("demo_avg_price") or r["entry"])
+                orig_sl = float(r["sl"])
+                sl_dist = abs(entry_v - orig_sl)
+                if entry_v > 0 and sl_dist > 0 and pos.mark_price > 0:
+                    cur_r = (
+                        (pos.mark_price - entry_v) / sl_dist
+                        if direction == "LONG"
+                        else (entry_v - pos.mark_price) / sl_dist
+                    )
+                    prev_peak = float(meta.get("demo_peak_r") or 0.0)
+                    peak_r = max(prev_peak, cur_r)
+                    if peak_r > prev_peak + 0.05:
+                        self.journal.update_signal_meta(sig_id, {"demo_peak_r": round(peak_r, 3)})
+                    cost = float(meta.get("round_trip_cost_pct", 0.0013))
+                    lock_res = self._compute_profit_lock_sl(direction, entry_v, orig_sl, cost, peak_r, pos.mark_price)
+                    if lock_res is not None:
+                        cand_sl, lock_r = lock_res
+                        cur_sl = float(meta.get("demo_sl_price") or orig_sl)
+                        step_tol = 0.02 * sl_dist if r["status"] == "OPEN" else 0.20 * sl_dist
+                        improves = (cand_sl > cur_sl + step_tol) if direction == "LONG" else (cand_sl < cur_sl - step_tol)
+                        if improves:
+                            ok_sl, new_sl_id, _ = await self.demo.replace_stop_loss(
+                                sym,
+                                direction,
+                                cand_sl,
+                                str(meta.get("demo_sl_id") or ""),
+                                client_tag=f"tr{sig_id}",
+                                old_sl_price=cur_sl,
+                            )
+                            if ok_sl:
+                                updates += 1
+                                self.journal.mark_signal_status(sig_id, "PROFIT_TRAIL")
+                                self.journal.update_signal_meta(
+                                    sig_id,
+                                    {
+                                        "demo_be_moved": True,
+                                        "demo_sl_id": new_sl_id,
+                                        "demo_sl_price": cand_sl,
+                                        "demo_locked_r": round(lock_r, 2),
+                                        "demo_peak_r": round(peak_r, 3),
+                                    },
+                                )
+                                await self._notify_targets(
+                                    app,
+                                    targets,
+                                    f"🛡️ <b>İz Süren Stop Kârda Kilitlendi (#{sig_id})</b>\n"
+                                    f"• <b>{html.escape(sym)}</b> ({direction}) zirve: <b>+{peak_r:.2f}R</b>\n"
+                                    f"• Yeni SL (Mark): <code>{self.client.format_price(sym, cand_sl)}</code> "
+                                    f"(en az <b>+{lock_r:.2f}R</b> kâr kilidi)",
+                                )
+                            elif new_sl_id:
+                                self.journal.update_signal_meta(sig_id, {"demo_sl_id": new_sl_id})
+            elif exit_mode == "TBE" and r["status"] == "OPEN" and not meta.get("demo_be_moved"):
                 be_trig = float(meta.get("be_trigger_price") or 0.0)
                 entry_v = float(meta.get("demo_avg_price") or r["entry"])
                 cost = float(meta.get("round_trip_cost_pct", 0.0013))

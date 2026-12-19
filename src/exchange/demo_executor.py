@@ -340,6 +340,78 @@ class BinanceDemoExecutor:
             except Exception as exc:
                 return False, "", 0.0, self._safe_err(exc)
 
+    async def _place_take_profit_close_pos_unlocked(
+        self,
+        symbol: str,
+        direction: str,
+        tp_price: float,
+        qty: float,
+        tag: str,
+    ) -> tuple[str, float, str]:
+        """Places server-side MARK_PRICE TAKE_PROFIT_MARKET (closePosition=True so Binance Positions UI shows TP/SL)."""
+        exit_side = "sell" if direction == "LONG" else "buy"
+        rounded_tp = self._round_price(symbol, tp_price)
+        if rounded_tp <= 0:
+            return "", 0.0, "Geçersiz TP fiyatı"
+        params_cp = {
+            "triggerPrice": rounded_tp,
+            "closePosition": True,
+            "workingType": "MARK_PRICE",
+            "priceProtect": True,
+            "clientOrderId": _make_client_id(f"{tag}_tp"),
+        }
+        try:
+            ord_ = await self.exchange.create_order(symbol, "TAKE_PROFIT_MARKET", exit_side, None, None, params_cp)
+            return _extract_order_id(ord_), rounded_tp, ""
+        except Exception as exc1:
+            if qty <= 0:
+                return "", rounded_tp, self._safe_err(exc1)
+            params_ro = {
+                "triggerPrice": rounded_tp,
+                "reduceOnly": True,
+                "workingType": "MARK_PRICE",
+                "clientOrderId": _make_client_id(f"{tag}_tpr"),
+            }
+            try:
+                ord_ = await self.exchange.create_order(symbol, "TAKE_PROFIT_MARKET", exit_side, qty, None, params_ro)
+                return _extract_order_id(ord_), rounded_tp, ""
+            except Exception as exc2:
+                return "", rounded_tp, f"{self._safe_err(exc1)} | fallback: {self._safe_err(exc2)}"
+
+    async def ensure_take_profit(
+        self,
+        symbol: str,
+        direction: str,
+        tp_price: float,
+        qty: float,
+        client_tag: str = "tpr",
+    ) -> tuple[bool, str, float, str]:
+        """Attaches a missing server-side closePosition TAKE_PROFIT_MARKET on an open Demo position."""
+        try:
+            self._assert_demo_only()
+        except Exception as exc:
+            return False, "", 0.0, self._safe_err(exc)
+        async with self._lock:
+            try:
+                if not self._markets_loaded:
+                    await self.exchange.load_markets()
+                    self._markets_loaded = True
+                live_qty, live_dir = await self._get_position_size(symbol)
+                if live_qty <= 0:
+                    return False, "", 0.0, "Açık pozisyon bulunamadı."
+                use_dir = live_dir or direction
+                cur_mark = await self._get_mark_price(symbol)
+                if cur_mark > 0:
+                    valid = (tp_price > cur_mark) if use_dir == "LONG" else (tp_price < cur_mark)
+                    if not valid:
+                        return False, "", 0.0, f"TP ({tp_price}) anlık mark ({cur_mark}) gerisinde."
+                tp_id, placed_px, err = await self._place_take_profit_close_pos_unlocked(
+                    symbol, use_dir, tp_price, live_qty or qty, client_tag
+                )
+                return (not err), tp_id, placed_px, err
+            except Exception as exc:
+                return False, "", 0.0, self._safe_err(exc)
+
     async def fetch_symbol_realized_pnl(self, symbol: str, since_ms: int) -> tuple[float | None, float | None]:
         """Returns (net_realized_usdt, last_fill_price) for symbol since since_ms via Demo income/trades."""
         self._assert_demo_only()
@@ -580,36 +652,51 @@ class BinanceDemoExecutor:
                     ("tp3", plan.tp_weights[2], plan.tp3),
                 ]
                 active_legs = [(lbl, w, px) for lbl, w, px in legs if w > 0 and px > 0]
-                rem_qty = filled
-                for idx, (lbl, w, raw_px) in enumerate(active_legs):
+                if len(active_legs) == 1:
+                    lbl, _, raw_px = active_legs[0]
                     tp_px = self._round_price(plan.symbol, raw_px)
-                    is_last = idx == len(active_legs) - 1
-                    leg_qty = self._round_qty(plan.symbol, rem_qty if is_last else filled * w)
-                    if leg_qty <= 0 or leg_qty * tp_px < min_not:
-                        warnings.append(f"{lbl.upper()} min. sınır altında, atlandı")
-                        continue
                     tp_side_ok = (tp_px > cur_mark) if plan.direction == "LONG" else (tp_px < cur_mark)
                     if not tp_side_ok:
                         warnings.append(f"{lbl.upper()} fiyat geçti, atlandı")
-                        continue
-                    try:
-                        tp_ord = await self.exchange.create_order(
-                            plan.symbol,
-                            "TAKE_PROFIT_MARKET",
-                            exit_side,
-                            leg_qty,
-                            None,
-                            {
-                                "triggerPrice": tp_px,
-                                "reduceOnly": True,
-                                "workingType": "MARK_PRICE",
-                                "clientOrderId": _make_client_id(f"{client_tag}_{lbl}"),
-                            },
+                    else:
+                        tp_id, _, tp_err = await self._place_take_profit_close_pos_unlocked(
+                            plan.symbol, plan.direction, tp_px, filled, client_tag
                         )
-                        tp_ids.append(_extract_order_id(tp_ord))
-                        rem_qty = max(0.0, rem_qty - leg_qty)
-                    except Exception as exc:
-                        warnings.append(f"{lbl.upper()} kurulamadı: {self._safe_err(exc)[:80]}")
+                        if tp_id:
+                            tp_ids.append(tp_id)
+                        elif tp_err:
+                            warnings.append(f"{lbl.upper()} kurulamadı: {tp_err[:80]}")
+                else:
+                    rem_qty = filled
+                    for idx, (lbl, w, raw_px) in enumerate(active_legs):
+                        tp_px = self._round_price(plan.symbol, raw_px)
+                        is_last = idx == len(active_legs) - 1
+                        leg_qty = self._round_qty(plan.symbol, rem_qty if is_last else filled * w)
+                        if leg_qty <= 0 or leg_qty * tp_px < min_not:
+                            warnings.append(f"{lbl.upper()} min. sınır altında, atlandı")
+                            continue
+                        tp_side_ok = (tp_px > cur_mark) if plan.direction == "LONG" else (tp_px < cur_mark)
+                        if not tp_side_ok:
+                            warnings.append(f"{lbl.upper()} fiyat geçti, atlandı")
+                            continue
+                        try:
+                            tp_ord = await self.exchange.create_order(
+                                plan.symbol,
+                                "TAKE_PROFIT_MARKET",
+                                exit_side,
+                                leg_qty,
+                                None,
+                                {
+                                    "triggerPrice": tp_px,
+                                    "reduceOnly": True,
+                                    "workingType": "MARK_PRICE",
+                                    "clientOrderId": _make_client_id(f"{client_tag}_{lbl}"),
+                                },
+                            )
+                            tp_ids.append(_extract_order_id(tp_ord))
+                            rem_qty = max(0.0, rem_qty - leg_qty)
+                        except Exception as exc:
+                            warnings.append(f"{lbl.upper()} kurulamadı: {self._safe_err(exc)[:80]}")
 
                 return DemoExecutionResult(
                     ok=True,
