@@ -334,15 +334,12 @@ def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
         binance_demo_api_secret="sec",
         account_equity_usdt=100.0,
         risk_per_trade_pct=1.0,
-        max_open_positions=6,
-        max_same_direction_positions=3,
-        be_exempt_from_quota=False,
-        margin_reserve_pct=0.30,
-        max_open_risk_pct=6.5,
     )
     bot = ScalpTelegramBot(s)
     assert s.max_open_positions == 6 and s.max_same_direction_positions == 3
     assert s.be_exempt_from_quota is False and s.margin_reserve_pct == 0.30
+    assert s.max_open_risk_pct == 6.5 and s.daily_loss_limit_r == 3.0
+    assert s.auto_scan_max_alerts_per_cycle == 4
 
     def _mk_plan(sym: str, direction: str = "LONG") -> object:
         sig = SetupSignal(
@@ -355,12 +352,16 @@ def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
         assert plan is not None
         return plan
 
-    # 1. Strict 1A (noBE): 3 LONG (1 BE_TRAIL + 2 OPEN) fills 3/3 LONG quota -> 4th LONG blocked
-    for sym, st in [("A/USDT:USDT", "BE_TRAIL"), ("B/USDT:USDT", "OPEN"), ("C/USDT:USDT", "OPEN")]:
+    # 1. Strict 1A (noBE): 3 LONG (1 PROFIT_TRAIL + 1 BE_TRAIL + 1 OPEN) fills 3/3 LONG quota -> 4th LONG blocked
+    #    and PROFIT_TRAIL / BE_TRAIL contribute 0.0 to open_risk_usdt
+    for sym, st in [("A/USDT:USDT", "BE_TRAIL"), ("B/USDT:USDT", "PROFIT_TRAIL"), ("C/USDT:USDT", "OPEN")]:
         sid = bot.journal.add_signal(_mk_plan(sym, "LONG"))  # type: ignore[arg-type]
         bot.journal.update_signal_meta(sid, {"demo": True, "demo_margin_usdt": 3.0})
         if st != "OPEN":
             bot.journal.mark_signal_status(sid, st)
+
+    bud_check = bot._demo_budget_state()
+    assert abs(bud_check["open_risk_usdt"] - 1.0) < 1e-6
 
     sid_blk, _, err_blk = asyncio.run(bot._execute_demo_entry(_mk_plan("D/USDT:USDT", "LONG")))  # type: ignore[arg-type]
     assert sid_blk is None and "3/3" in err_blk
@@ -398,6 +399,11 @@ def test_unlimited_demo_mode_allows_multiple_symbols_but_blocks_duplicate(tmp_pa
         binance_demo_api_secret="sec",
         account_equity_usdt=100.0,
         risk_per_trade_pct=1.0,
+        max_open_positions=0,
+        max_same_direction_positions=0,
+        margin_reserve_pct=0.0,
+        max_open_risk_pct=0.0,
+        daily_loss_limit_r=0.0,
     )
     assert s.max_open_positions == 0 and s.max_same_direction_positions == 0
     assert s.margin_reserve_pct == 0.0 and s.max_open_risk_pct == 0.0 and s.daily_loss_limit_r == 0.0

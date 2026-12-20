@@ -424,7 +424,7 @@ class ScalpTelegramBot:
                     sl = float(r.get("sl") or 0.0)
                     slp = abs(entry - sl) / entry if entry > 0 else 0.02
                     used_margin += (float(r.get("risk_usdt") or 1.0) / max(0.0065, slp)) / lev
-            if r.get("status") not in ("BE_TRAIL", "TP2_BE"):
+            if r.get("status") not in ("BE_TRAIL", "PROFIT_TRAIL", "TP2_BE"):
                 open_risk_usdt += float(r.get("risk_usdt") or 0.0)
 
         return {
@@ -457,7 +457,7 @@ class ScalpTelegramBot:
                 hard_cap = self.settings.max_open_positions + 2
                 if len(demo_open) >= hard_cap:
                     return None, None, f"Toplam açık demo pozisyon sert tavanı dolu ({len(demo_open)}/{hard_cap})."
-            quota_pool = [r for r in demo_open if r.get("status") not in ("BE_TRAIL", "TP2_BE")]
+            quota_pool = [r for r in demo_open if r.get("status") not in ("BE_TRAIL", "PROFIT_TRAIL", "TP2_BE")]
         else:
             quota_pool = demo_open
 
@@ -918,8 +918,8 @@ class ScalpTelegramBot:
             cb_line = f"• Devre kesici: ⚪ Sınırsız (Bugün {pf['today_r']:+.2f}R)"
         bud = self._demo_budget_state()
         d_open = bud["demo_open"]
-        d_pool = [r for r in d_open if r.get("status") not in ("BE_TRAIL", "TP2_BE")] if self.settings.be_exempt_from_quota else d_open
-        d_be = sum(1 for r in d_open if r.get("status") in ("BE_TRAIL", "TP2_BE"))
+        d_pool = [r for r in d_open if r.get("status") not in ("BE_TRAIL", "PROFIT_TRAIL", "TP2_BE")] if self.settings.be_exempt_from_quota else d_open
+        d_be = sum(1 for r in d_open if r.get("status") in ("BE_TRAIL", "PROFIT_TRAIL", "TP2_BE"))
         d_long = sum(1 for r in d_pool if r["direction"] == "LONG")
         d_short = sum(1 for r in d_pool if r["direction"] == "SHORT")
         be_txt = f" | BE korumalı: <b>{d_be}</b>" if d_be else ""
