@@ -152,8 +152,8 @@ def test_bb_squeeze_bo_and_rsi_hook_and_btc_4h_alignment() -> None:
 
 
 def test_planner_setup_e_fixed_2r_and_d_tbe_3r() -> None:
-    s = Settings(account_equity_usdt=100.0, risk_per_trade_pct=1.0)
-    for st, exp_mode, exp_tp_m in (("LONG_LIQ_FLUSH", "FIXED", 2.0), ("CROWDED_SQUEEZE", "TBE", 3.0)):
+    s = Settings(_env_file=None, account_equity_usdt=100.0, risk_per_trade_pct=1.0)
+    for st, exp_mode, exp_tp_m in (("LONG_LIQ_FLUSH", "FIXED", 2.0), ("CROWDED_SQUEEZE", "TBE", 2.0)):
         sig = SetupSignal(
             symbol="SOL/USDT:USDT", direction="LONG", setup_type=st, setup_name_tr="t", signal_tf="1h",  # type: ignore[arg-type]
             score=82, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
@@ -338,8 +338,11 @@ def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
     bot = ScalpTelegramBot(s)
     assert s.max_open_positions == 6 and s.max_same_direction_positions == 3
     assert s.be_exempt_from_quota is False and s.margin_reserve_pct == 0.30
-    assert s.max_open_risk_pct == 6.5 and s.daily_loss_limit_r == 3.0
+    assert s.max_open_risk_pct == 7.5 and s.daily_loss_limit_r == 3.0
     assert s.auto_scan_max_alerts_per_cycle == 4
+    assert s.tbe_tp_r == 2.0 and s.tracker_interval_sec == 20
+    s_def = Settings(_env_file=None, db_path=str(tmp_path / "def.db"), telegram_allowed_user_ids="123")
+    assert s_def.account_equity_usdt == 100.0 and s_def.risk_per_trade_pct == 1.5
 
     def _mk_plan(sym: str, direction: str = "LONG") -> object:
         sig = SetupSignal(
@@ -485,7 +488,7 @@ def test_profit_lock_trailing_steps_up_and_never_moves_back(tmp_path: Path) -> N
     assert sl1_px > 100.25 and sl1_px < 100.50
     assert bot.journal.get_signal_by_id(sig_id)["status"] == "PROFIT_TRAIL"
 
-    # 2. Mark surges to +1.65R (103.30) -> steps SL up to +0.60R (~101.33)
+    # 2. Mark surges to +1.65R (103.30) -> steps SL up to +0.80R (~101.73)
     bot.demo.fetch_account_snapshot = AsyncMock(
         return_value=DemoAccountSnapshot(
             5001.6, 4990.0, [DemoPosition("ENA/USDT:USDT", "LONG", 0.5, 100.0, 103.30, 1.65, 10, "isolated")], 0, 2
@@ -495,7 +498,31 @@ def test_profit_lock_trailing_steps_up_and_never_moves_back(tmp_path: Path) -> N
     u2 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(minutes=1)))
     assert u2 == 1
     sl2_px = bot.demo.replace_stop_loss.call_args[0][2]
-    assert sl2_px > 101.25 and sl2_px < 101.50
+    assert sl2_px > 101.65 and sl2_px < 101.90
+
+    # 2b. Mark reaches +1.75R (103.50) -> steps SL up to +1.30R (~102.73)
+    bot.demo.fetch_account_snapshot = AsyncMock(
+        return_value=DemoAccountSnapshot(
+            5001.75, 4990.0, [DemoPosition("ENA/USDT:USDT", "LONG", 0.5, 100.0, 103.50, 1.75, 10, "isolated")], 0, 2
+        )
+    )
+    bot.demo.replace_stop_loss = AsyncMock(return_value=(True, "sl2b", ""))
+    u2b = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(minutes=2)))
+    assert u2b == 1
+    sl2b_px = bot.demo.replace_stop_loss.call_args[0][2]
+    assert sl2b_px > 102.65 and sl2b_px < 102.90
+
+    # 2c. Mark reaches +1.90R (103.80) -> steps SL up to +1.55R (~103.23)
+    bot.demo.fetch_account_snapshot = AsyncMock(
+        return_value=DemoAccountSnapshot(
+            5001.90, 4990.0, [DemoPosition("ENA/USDT:USDT", "LONG", 0.5, 100.0, 103.80, 1.90, 10, "isolated")], 0, 2
+        )
+    )
+    bot.demo.replace_stop_loss = AsyncMock(return_value=(True, "sl2c", ""))
+    u2c = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(minutes=3)))
+    assert u2c == 1
+    sl2c_px = bot.demo.replace_stop_loss.call_args[0][2]
+    assert sl2c_px > 103.15 and sl2c_px < 103.40
 
     # 3. Mark drops back to 102.00 -> SL must NEVER move down
     bot.demo.fetch_account_snapshot = AsyncMock(
@@ -504,7 +531,7 @@ def test_profit_lock_trailing_steps_up_and_never_moves_back(tmp_path: Path) -> N
         )
     )
     bot.demo.replace_stop_loss = AsyncMock(return_value=(True, "sl3", ""))
-    u3 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(minutes=2)))
+    u3 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(minutes=4)))
     assert u3 == 0
     bot.demo.replace_stop_loss.assert_not_called()
 

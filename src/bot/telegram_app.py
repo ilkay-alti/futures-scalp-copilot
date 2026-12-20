@@ -1555,14 +1555,14 @@ class ScalpTelegramBot:
         sl_dist = abs(entry - orig_sl)
         if entry <= 0 or sl_dist <= 0 or peak_r < 1.0:
             return None
-        if peak_r >= 3.0:
-            lock_r = peak_r - 1.0
-        elif peak_r >= 2.5:
-            lock_r = 1.70
-        elif peak_r >= 2.0:
-            lock_r = 1.15
-        elif peak_r >= 1.5:
-            lock_r = 0.60
+        if peak_r >= 2.20:
+            lock_r = peak_r - 0.50
+        elif peak_r >= 1.85:
+            lock_r = 1.55
+        elif peak_r >= 1.70:
+            lock_r = 1.30
+        elif peak_r >= 1.40:
+            lock_r = 0.80
         else:
             lock_r = 0.10
         if direction == "LONG":
@@ -1632,7 +1632,7 @@ class ScalpTelegramBot:
             pos = live_by_sym.get(sym)
 
             if pos is None:
-                if age_sec < 90:
+                if age_sec < 45:
                     continue
                 await self.demo.cancel_symbol_orders(sym, only_if_flat=True)
                 await asyncio.sleep(0.3)
@@ -1709,7 +1709,7 @@ class ScalpTelegramBot:
                     _log(f"Demo expiry kapatma hatası (#{sig_id} {sym}): {err_c}")
                 continue
 
-            if age_sec >= 90:
+            if age_sec >= 45:
                 trg_orders = await self.demo.fetch_symbol_open_trigger_orders(sym)
                 exp_sl_id = str(meta.get("demo_sl_id") or "")
                 if trg_orders is not None and not self._has_stop_loss_order(trg_orders, exp_sl_id):
@@ -1753,7 +1753,7 @@ class ScalpTelegramBot:
                                 f"• <b>{html.escape(sym)}</b> ({direction}) → <code>{self.client.format_price(sym, tp_px)}</code>",
                             )
 
-            # Live profit-lock trailing stop (updates every 60s from Demo mark_price; locks profit from +1.0R upward)
+            # Live profit-lock trailing stop (updates every tracker_interval_sec from Demo mark_price; locks profit from +1.0R upward)
             if self.settings.enable_profit_lock_trailing and exit_mode in ("TBE", "FIXED"):
                 entry_v = float(meta.get("demo_avg_price") or r["entry"])
                 orig_sl = float(r["sl"])
@@ -1773,7 +1773,7 @@ class ScalpTelegramBot:
                     if lock_res is not None:
                         cand_sl, lock_r = lock_res
                         cur_sl = float(meta.get("demo_sl_price") or orig_sl)
-                        step_tol = 0.02 * sl_dist if r["status"] in ("OPEN", "BE_TRAIL") else 0.20 * sl_dist
+                        step_tol = 0.02 * sl_dist if r["status"] in ("OPEN", "BE_TRAIL") else 0.15 * sl_dist
                         improves = (cand_sl > cur_sl + step_tol) if direction == "LONG" else (cand_sl < cur_sl - step_tol)
                         if improves:
                             ok_sl, new_sl_id, err_sl = await self.demo.replace_stop_loss(
@@ -1902,7 +1902,7 @@ class ScalpTelegramBot:
     async def _tracker_loop(self, app: Application) -> None:
         while True:
             try:
-                await asyncio.sleep(60)
+                await asyncio.sleep(max(10, int(self.settings.tracker_interval_sec)))
                 events = await self.journal.evaluate_open_signals(
                     self.client,
                     expiry_hours=self.settings.signal_expiry_hours,

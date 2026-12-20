@@ -10,8 +10,8 @@ class Settings(BaseSettings):
 
     top_n_pairs: int = 60
     min_quote_volume_usdt: float = 20_000_000.0
-    account_equity_usdt: float = 1000.0
-    risk_per_trade_pct: float = 1.0
+    account_equity_usdt: float = 100.0
+    risk_per_trade_pct: float = 1.5
     max_leverage: int = 20
 
     taker_fee_pct: float = 0.0005
@@ -29,8 +29,9 @@ class Settings(BaseSettings):
     signal_expiry_hours_1h: int = 36
     signal_expiry_hours_tbe: int = 48
     tbe_be_trigger_r: float = 1.0
-    tbe_tp_r: float = 3.0
+    tbe_tp_r: float = 2.0
     enable_profit_lock_trailing: bool = True
+    tracker_interval_sec: int = 20
 
     db_path: str = "data/signals.db"
     ohlcv_cache_ttl_sec: int = 30
@@ -43,7 +44,7 @@ class Settings(BaseSettings):
     max_same_direction_positions: int = 3
     be_exempt_from_quota: bool = False
     margin_reserve_pct: float = 0.30
-    max_open_risk_pct: float = 6.5
+    max_open_risk_pct: float = 7.5
     daily_loss_limit_r: float = 3.0
 
     enable_setup_a_pullback: bool = False
