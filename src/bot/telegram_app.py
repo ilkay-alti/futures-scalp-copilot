@@ -1312,26 +1312,38 @@ class ScalpTelegramBot:
                 parse_mode=ParseMode.HTML,
             )
 
+    @staticmethod
+    async def _safe_edit_cb(cq: Any, text: str, **kwargs: Any) -> None:
+        try:
+            await cq.edit_message_text(text, **kwargs)
+        except Exception as exc:
+            low = str(exc).lower()
+            if "not modified" not in low and "message to edit not found" not in low:
+                _log(f"Callback mesajı güncellenemedi: {exc}")
+
     async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.callback_query:
             return
         cq = update.callback_query
-        await cq.answer()
+        try:
+            await cq.answer()
+        except Exception:
+            pass
         data = cq.data or ""
         if ":" not in data:
             return
         action, arg = data.split(":", 1)
 
         if action == "kill_cancel":
-            await cq.edit_message_text("İptal edildi; demo pozisyonlara dokunulmadı.")
+            await self._safe_edit_cb(cq, "İptal edildi; demo pozisyonlara dokunulmadı.")
             return
 
         if action == "kill_confirm":
             if not self.demo.is_configured or not self.demo.has_allowed_users:
-                await cq.edit_message_text("ℹ️ Aktif/yetkili demo hesabı yok.")
+                await self._safe_edit_cb(cq, "ℹ️ Aktif/yetkili demo hesabı yok.")
                 return
             msg = await self._run_kill_switch()
-            await cq.edit_message_text(msg, parse_mode=ParseMode.HTML)
+            await self._safe_edit_cb(cq, msg, parse_mode=ParseMode.HTML)
             return
 
         if action == "refresh":
@@ -1344,21 +1356,19 @@ class ScalpTelegramBot:
             )
             if res.plan is None:
                 reasons = ", ".join(res.diagnostics_tr)
-                await cq.edit_message_text(
+                await self._safe_edit_cb(
+                    cq,
                     f"ℹ️ <b>{html.escape(arg)}</b> yenilendi: Aktif kurulum artık geçerli değil.\n({html.escape(reasons)})",
                     parse_mode=ParseMode.HTML,
                 )
                 return
             key = self._cache_plan(res.plan)
-            try:
-                await cq.edit_message_text(
-                    format_signal_card_tr(res.plan, self.client.format_price, self.client.format_amount),
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=self._plan_keyboard(key, res.plan.symbol, res.plan.signal_tf),
-                )
-            except Exception as exc:
-                if "not modified" not in str(exc).lower():
-                    _log(f"Yenile mesajı güncellenemedi: {exc}")
+            await self._safe_edit_cb(
+                cq,
+                format_signal_card_tr(res.plan, self.client.format_price, self.client.format_amount),
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._plan_keyboard(key, res.plan.symbol, res.plan.signal_tf),
+            )
             return
 
         if action == "close":
@@ -1566,19 +1576,37 @@ class ScalpTelegramBot:
         else:
             lock_r = 0.10
         if direction == "LONG":
-            cand = entry * (1.0 + cost_pct) + lock_r * sl_dist
-            if mark_price > 0 and cand >= mark_price - 0.15 * sl_dist:
+            be_base = entry * (1.0 + cost_pct)
+            cand = be_base + lock_r * sl_dist
+            if mark_price > 0:
+                max_safe = mark_price - 0.15 * sl_dist
+                if cand > max_safe:
+                    cand = max_safe
+                    lock_r = (cand - be_base) / sl_dist
+            if lock_r < 0.10:
                 return None
         else:
-            cand = max(1e-9, entry * (1.0 - cost_pct) - lock_r * sl_dist)
-            if mark_price > 0 and cand <= mark_price + 0.15 * sl_dist:
+            be_base = max(1e-9, entry * (1.0 - cost_pct))
+            cand = max(1e-9, be_base - lock_r * sl_dist)
+            if mark_price > 0:
+                min_safe = mark_price + 0.15 * sl_dist
+                if cand < min_safe:
+                    cand = min_safe
+                    lock_r = (be_base - cand) / sl_dist
+            if lock_r < 0.10:
                 return None
-        return cand, lock_r
+        return cand, round(lock_r, 2)
 
     async def _reconcile_demo_positions(self, app: Application, now_utc: datetime | None = None) -> int:
         """Tracks demo-backed signals strictly from Binance Demo exchange state (never mainnet OHLCV)."""
         if not (self.demo.is_configured and self.demo.has_allowed_users):
             return 0
+        if self._action_lock.locked():
+            return 0
+        async with self._action_lock:
+            return await self._reconcile_demo_positions_unlocked(app, now_utc=now_utc)
+
+    async def _reconcile_demo_positions_unlocked(self, app: Application, now_utc: datetime | None = None) -> int:
         demo_open_rows = [
             r for r in self.journal.get_open_signals() if self.journal.get_signal_meta(r).get("demo")
         ]
@@ -1643,11 +1671,14 @@ class ScalpTelegramBot:
                 if net_u is not None:
                     risk_u = max(1e-9, float(r.get("risk_usdt") or 1.0))
                     ratio = net_u / risk_u
-                    status = (
-                        "TP"
-                        if ratio >= 0.30
-                        else ("TRAIL_WIN" if (ratio >= 0.05 and r.get("status") == "PROFIT_TRAIL") else ("BE" if ratio > -0.25 else "SL"))
-                    )
+                    if r.get("status") == "PROFIT_TRAIL" and 0.05 <= ratio < 1.75:
+                        status = "TRAIL_WIN"
+                    elif ratio >= 0.30:
+                        status = "TP"
+                    elif ratio > -0.25:
+                        status = "BE"
+                    else:
+                        status = "SL"
                     ev_r = self.journal.close_signal_exact(sig_id, status, net_u, close_price=close_px, now_utc=now)
                 else:
                     px = close_px or float(r["entry"])

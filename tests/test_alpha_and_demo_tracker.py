@@ -606,6 +606,16 @@ def test_be_trail_upgrades_to_profit_trail_and_classifies_trail_win(tmp_path: Pa
     r_closed = bot.journal.get_signal_by_id(sig_id)
     assert r_closed is not None and r_closed["status"] == "TRAIL_WIN"
 
+    # Mid-ladder PROFIT_TRAIL close at +1.20R must also classify as TRAIL_WIN (not full TP)
+    sig_id2 = bot.journal.add_signal(plan, created_at=created)
+    bot.journal.mark_signal_status(sig_id2, "PROFIT_TRAIL")
+    bot.journal.update_signal_meta(sig_id2, {"demo": True, "demo_sl_id": "sl_p2", "demo_sl_price": 102.0})
+    bot.demo.fetch_symbol_realized_pnl = AsyncMock(return_value=(1.20, 102.53))
+    upd_close2 = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now + timedelta(minutes=6)))
+    assert upd_close2 == 1
+    r_closed2 = bot.journal.get_signal_by_id(sig_id2)
+    assert r_closed2 is not None and r_closed2["status"] == "TRAIL_WIN"
+
 
 def test_reconcile_alerts_on_kritik_sl_and_untracked_orphan(tmp_path: Path) -> None:
     from src.bot.telegram_app import ScalpTelegramBot
@@ -694,3 +704,53 @@ def test_simulate_portfolio_unlimited_caps() -> None:
     rep = BacktestReport(symbol="MULTI", bars_5m=100, trades=trades, total_trades=4)
     pf = simulate_portfolio_equity([rep], initial_equity=100.0, risk_pct=1.0, max_open=0, max_same_dir=0)
     assert pf["taken_trades"] == 4 and pf["skipped_corr"] == 0 and pf["final_equity"] > 100.0
+
+
+def test_profit_lock_clamps_on_narrow_sl_and_pullback_retry() -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+
+    fn = ScalpTelegramBot._compute_profit_lock_sl
+    # Case A: narrow SL (0.65%), peak +1.85R, mark right at +1.85R -> clamped safely below mark
+    res_a = fn("LONG", 100.0, 99.35, 0.0013, 1.85, 101.2025)
+    assert res_a is not None
+    sl_a, lock_a = res_a
+    assert sl_a <= 101.2025 - 0.15 * 0.65 + 1e-9
+    assert lock_a >= 1.45
+
+    # Case B: pullback after transient retry (peak +1.85R, mark pulled back to +1.50R = 103.00)
+    res_b = fn("LONG", 100.0, 98.0, 0.0013, 1.85, 103.00)
+    assert res_b is not None
+    sl_b, lock_b = res_b
+    assert abs(sl_b - 102.70) < 1e-6 and 1.25 <= lock_b <= 1.32
+
+    # Case C: SHORT symmetry on narrow SL (0.65%)
+    res_c = fn("SHORT", 100.0, 100.65, 0.0013, 1.85, 98.7975)
+    assert res_c is not None
+    sl_c, lock_c = res_c
+    assert sl_c >= 98.7975 + 0.15 * 0.65 - 1e-9
+    assert lock_c >= 1.45
+
+    # Case D: mark pulled back below BE + 0.10R + 0.15R buffer -> None
+    assert fn("LONG", 100.0, 98.0, 0.0013, 1.85, 100.50) is None
+
+
+def test_reconcile_skips_when_action_lock_held(tmp_path: Path) -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+
+    s = Settings(
+        _env_file=None,
+        db_path=str(tmp_path / "lk.db"),
+        telegram_allowed_user_ids="123",
+        binance_demo_api_key="k",
+        binance_demo_api_secret="sec",
+    )
+    bot = ScalpTelegramBot(s)
+    bot.demo.fetch_account_snapshot = AsyncMock()
+    fake_app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+
+    async def _run() -> int:
+        async with bot._action_lock:
+            return await bot._reconcile_demo_positions(fake_app)
+
+    assert asyncio.run(_run()) == 0
+    bot.demo.fetch_account_snapshot.assert_not_called()
