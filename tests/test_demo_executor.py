@@ -383,3 +383,98 @@ def test_safe_err_redacts_hmac_signature() -> None:
     assert "725f6d8336e06cc228a2acc0cce28db0" not in cleaned
     assert "signature=***" in cleaned
     assert "recvWindow=10000" in cleaned
+
+
+def test_live_mode_requires_double_lock_and_correct_host() -> None:
+    # Missing live_confirmed -> fail-closed
+    ex_locked = BinanceDemoExecutor("k", "s", allowed_user_ids={1}, is_live=True, live_confirmed=False)
+    asyncio.run(ex_locked.close())
+    try:
+        ex_locked._assert_demo_only()
+        raise AssertionError("Expected LIVE_TRADING_ENABLED guard")
+    except RuntimeError as exc:
+        assert "LIVE_TRADING_ENABLED=true" in str(exc)
+
+    # Double lock enabled -> must use fapi.binance.com and reject demo host
+    ex_live = BinanceDemoExecutor("k", "s", allowed_user_ids={1}, is_live=True, live_confirmed=True)
+    asyncio.run(ex_live.close())
+    assert ex_live.is_live is True and ex_live.allowed_host == "fapi.binance.com"
+    ex_live._assert_demo_only()
+    ex_live.exchange.urls["api"]["fapiPrivate"] = "https://demo-fapi.binance.com/fapi/v1"
+    try:
+        ex_live._assert_demo_only()
+        raise AssertionError("Expected host mismatch guard")
+    except RuntimeError as exc:
+        assert "demo-fapi.binance.com" in str(exc)
+
+
+def test_live_connect_rejects_hedge_and_multi_asset_modes() -> None:
+    class _ModeExchange(_FakeDemoExchange):
+        def __init__(self, dual: bool, multi: bool) -> None:
+            super().__init__()
+            self._dual = dual
+            self._multi = multi
+            self.urls = {"api": {"fapiPrivate": "https://fapi.binance.com/fapi/v1"}}
+
+        async def fetch_balance(self) -> dict[str, Any]:
+            return {"USDT": {"total": 100.0, "free": 100.0}}
+
+        async def fapiPrivateGetPositionSideDual(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"dualSidePosition": self._dual}
+
+        async def set_position_mode(self, hedged: bool) -> None:
+            raise RuntimeError("Cannot switch with open positions")
+
+        async def fapiPrivateGetMultiAssetsMargin(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"multiAssetsMargin": self._multi}
+
+    ex_h = BinanceDemoExecutor("k", "s", allowed_user_ids={1}, is_live=True, live_confirmed=True)
+    asyncio.run(ex_h.close())
+    ex_h.exchange = _ModeExchange(dual=True, multi=False)  # type: ignore[assignment]
+    ok_h, msg_h = asyncio.run(ex_h.connect())
+    assert not ok_h and "Hedge Mode" in msg_h
+
+    ex_m = BinanceDemoExecutor("k", "s", allowed_user_ids={1}, is_live=True, live_confirmed=True)
+    asyncio.run(ex_m.close())
+    ex_m.exchange = _ModeExchange(dual=False, multi=True)  # type: ignore[assignment]
+    ok_m, msg_m = asyncio.run(ex_m.connect())
+    assert not ok_m and "Multi-Asset" in msg_m
+
+
+def test_live_open_plan_blocks_below_reserve_floor_and_notional_cap() -> None:
+    class _LowBalExchange(_FakeDemoExchange):
+        def __init__(self) -> None:
+            super().__init__(demo_price=100.0)
+            self.urls = {"api": {"fapiPrivate": "https://fapi.binance.com/fapi/v1"}}
+
+        async def fetch_balance(self) -> dict[str, Any]:
+            return {"USDT": {"total": 100.0, "free": 25.0}}
+
+    ex = BinanceDemoExecutor(
+        "k", "s", allowed_user_ids={1}, is_live=True, live_confirmed=True, max_notional_usdt=200.0, min_free_usdt=30.0
+    )
+    asyncio.run(ex.close())
+    fake = _LowBalExchange()
+    ex.exchange = fake  # type: ignore[assignment]
+
+    r_cap = asyncio.run(ex.open_plan(_sample_plan(notional=250.0)))
+    assert not r_cap.ok and "tavan" in r_cap.error_tr.lower() and not fake.orders_created
+
+    r_bal = asyncio.run(ex.open_plan(_sample_plan(notional=100.0)))
+    assert not r_bal.ok and "tampon" in r_bal.error_tr.lower() and not fake.orders_created
+
+
+def test_live_settings_uses_separate_live_db_path() -> None:
+    from src.config import Settings
+
+    s_demo = Settings(_env_file=None, trading_env="demo")
+    assert s_demo.is_live_requested is False and s_demo.is_live_enabled is False
+    assert s_demo.effective_db_path == "data/signals.db"
+
+    s_live_half = Settings(_env_file=None, trading_env="live", live_trading_enabled=False)
+    assert s_live_half.is_live_requested is True and s_live_half.is_live_enabled is False
+    assert s_live_half.effective_db_path == "data/live_signals.db"
+
+    s_live = Settings(_env_file=None, trading_env="live", live_trading_enabled=True)
+    assert s_live.is_live_enabled is True and s_live.live_max_notional_usdt == 200.0
+    assert s_live.effective_db_path == "data/live_signals.db"

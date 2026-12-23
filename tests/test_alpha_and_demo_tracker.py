@@ -351,13 +351,13 @@ def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
         risk_per_trade_pct=1.0,
     )
     bot = ScalpTelegramBot(s)
-    assert s.max_open_positions == 6 and s.max_same_direction_positions == 3
+    assert s.max_open_positions == 4 and s.max_same_direction_positions == 2
     assert s.be_exempt_from_quota is False and s.margin_reserve_pct == 0.30
-    assert s.max_open_risk_pct == 7.5 and s.daily_loss_limit_r == 3.0
+    assert s.max_open_risk_pct == 5.0 and s.daily_loss_limit_r == 2.5
     assert s.auto_scan_max_alerts_per_cycle == 4
     assert s.tbe_tp_r == 2.0 and s.tracker_interval_sec == 20
     s_def = Settings(_env_file=None, db_path=str(tmp_path / "def.db"), telegram_allowed_user_ids="123")
-    assert s_def.account_equity_usdt == 100.0 and s_def.risk_per_trade_pct == 1.5
+    assert s_def.account_equity_usdt == 100.0 and s_def.risk_per_trade_pct == 1.0
 
     def _mk_plan(sym: str, direction: str = "LONG") -> object:
         sig = SetupSignal(
@@ -370,9 +370,9 @@ def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
         assert plan is not None
         return plan
 
-    # 1. Strict 1A (noBE): 3 LONG (1 PROFIT_TRAIL + 1 BE_TRAIL + 1 OPEN) fills 3/3 LONG quota -> 4th LONG blocked
-    #    and PROFIT_TRAIL / BE_TRAIL contribute 0.0 to open_risk_usdt
-    for sym, st in [("A/USDT:USDT", "BE_TRAIL"), ("B/USDT:USDT", "PROFIT_TRAIL"), ("C/USDT:USDT", "OPEN")]:
+    # 1. Strict M2 (noBE): 2 LONG (1 PROFIT_TRAIL + 1 OPEN) fills 2/2 LONG quota -> 3rd LONG blocked
+    #    and PROFIT_TRAIL contributes 0.0 to open_risk_usdt
+    for sym, st in [("B/USDT:USDT", "PROFIT_TRAIL"), ("C/USDT:USDT", "OPEN")]:
         sid = bot.journal.add_signal(_mk_plan(sym, "LONG"))  # type: ignore[arg-type]
         bot.journal.update_signal_meta(sid, {"demo": True, "demo_margin_usdt": 3.0})
         if st != "OPEN":
@@ -382,7 +382,7 @@ def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
     assert abs(bud_check["open_risk_usdt"] - 1.0) < 1e-6
 
     sid_blk, _, err_blk = asyncio.run(bot._execute_demo_entry(_mk_plan("D/USDT:USDT", "LONG")))  # type: ignore[arg-type]
-    assert sid_blk is None and "3/3" in err_blk
+    assert sid_blk is None and "2/2" in err_blk
 
     # 2. Opposite SHORT still allowed when margin reserve ($70 deployable) has plenty of room
     bot.demo.open_plan = AsyncMock(
@@ -394,14 +394,13 @@ def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
     sid_ok, rc, err_ok = asyncio.run(bot._execute_demo_entry(_mk_plan("S1/USDT:USDT", "SHORT")))  # type: ignore[arg-type]
     assert err_ok == "" and sid_ok is not None and rc is not None
 
-    # 3. 30% untouched cash reserve guard: if used margin >= $69, new $2+ margin trade must be blocked
-    sid_big = bot.journal.add_signal(_mk_plan("S2/USDT:USDT", "SHORT"))  # type: ignore[arg-type]
-    bot.journal.update_signal_meta(sid_big, {"demo": True, "demo_margin_usdt": 60.0})
+    # 3. 30% untouched cash reserve guard: with 3/4 open (B, C, S1), if used margin >= $69, new $2+ margin trade must be blocked
+    bot.journal.update_signal_meta(sid_ok, {"demo_margin_usdt": 62.0})
     sid_res, _, err_res = asyncio.run(bot._execute_demo_entry(_mk_plan("S3/USDT:USDT", "SHORT")))  # type: ignore[arg-type]
     assert sid_res is None and "tampon" in err_res.lower()
 
     # 4. Reserve floor lock: if closed demo losses drop effective equity <= $30, block all new entries
-    bot.journal.close_signal_exact(sid_big, "SL", -72.0)
+    bot.journal.close_signal_exact(sid_ok, "SL", -72.0)
     sid_flr, _, err_flr = asyncio.run(bot._execute_demo_entry(_mk_plan("S4/USDT:USDT", "SHORT")))  # type: ignore[arg-type]
     assert sid_flr is None and "taban" in err_flr.lower()
 

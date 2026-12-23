@@ -12,6 +12,7 @@ import ccxt.async_support as ccxt
 from src.risk.planner import TradePlan
 
 ALLOWED_DEMO_HOST = "demo-fapi.binance.com"
+ALLOWED_LIVE_HOST = "fapi.binance.com"
 _CID_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
 _SIG_RE = re.compile(r"(signature=)[^&\s\"']+", re.IGNORECASE)
 
@@ -95,12 +96,18 @@ class BinanceDemoExecutor:
         allowed_user_ids: set[int],
         max_price_deviation_pct: float = 0.005,
         max_notional_usdt: float = 2000.0,
+        is_live: bool = False,
+        live_confirmed: bool = False,
+        min_free_usdt: float = 0.0,
     ) -> None:
         self._api_key = (api_key or "").strip()
         self._api_secret = (api_secret or "").strip()
         self._allowed_user_ids = set(allowed_user_ids)
         self.max_price_deviation_pct = max(0.001, float(max_price_deviation_pct))
         self.max_notional_usdt = max(10.0, float(max_notional_usdt))
+        self._is_live = bool(is_live)
+        self._live_confirmed = bool(live_confirmed)
+        self.min_free_usdt = max(0.0, float(min_free_usdt))
         self._lock = asyncio.Lock()
         self._markets_loaded = False
         self._connected = False
@@ -118,8 +125,21 @@ class BinanceDemoExecutor:
                 },
             }
         )
-        # Hard-lock exclusively to Binance Demo Trading (demo-fapi.binance.com)
-        self.exchange.enable_demo_trading(True)
+        # Default stays strictly locked to Binance Demo Trading (demo-fapi.binance.com)
+        if not self._is_live:
+            self.exchange.enable_demo_trading(True)
+
+    @property
+    def is_live(self) -> bool:
+        return self._is_live
+
+    @property
+    def allowed_host(self) -> str:
+        return ALLOWED_LIVE_HOST if self._is_live else ALLOWED_DEMO_HOST
+
+    @property
+    def env_label(self) -> str:
+        return "Canlı" if self._is_live else "Demo"
 
     @property
     def is_configured(self) -> bool:
@@ -146,29 +166,34 @@ class BinanceDemoExecutor:
         return self._safe_err(exc)
 
     def _assert_demo_only(self) -> None:
-        """Fail-closed security gate blocking any non-demo host or unrestricted Telegram bot."""
+        """Fail-closed security gate enforcing allowed host, live double-lock, and Telegram allowlist."""
         if not self.is_configured:
-            raise RuntimeError("Demo API anahtarları tanımlı değil.")
+            raise RuntimeError(f"{self.env_label} API anahtarları tanımlı değil.")
+        if self._is_live and not self._live_confirmed:
+            raise RuntimeError("Güvenlik kilidi: Canlı işlem için LIVE_TRADING_ENABLED=true zorunludur.")
         if not self._allowed_user_ids:
-            raise RuntimeError("Güvenlik kilidi: TELEGRAM_ALLOWED_USER_IDS boşken demo emir yürütme kapalıdır.")
+            raise RuntimeError(f"Güvenlik kilidi: TELEGRAM_ALLOWED_USER_IDS boşken {self.env_label.lower()} emir yürütme kapalıdır.")
         api_urls = self.exchange.urls.get("api")
         if not isinstance(api_urls, dict):
             raise RuntimeError("Güvenlik kilidi: Geçersiz borsa API URL yapısı.")
+        expected_host = self.allowed_host
         checked = 0
         for key in ("fapiPrivate", "fapiPrivateV2", "fapiPrivateV3"):
             raw = api_urls.get(key)
             if not raw:
                 continue
             parsed = urlparse(str(raw))
-            if parsed.scheme != "https" or parsed.hostname != ALLOWED_DEMO_HOST:
-                raise RuntimeError(f"Güvenlik kilidi: Mainnet/yetkisiz uç nokta engellendi ({key}={parsed.hostname}).")
+            if parsed.scheme != "https" or parsed.hostname != expected_host:
+                raise RuntimeError(
+                    f"Güvenlik kilidi: Yetkisiz uç nokta engellendi ({key}={parsed.hostname}, beklenen={expected_host})."
+                )
             checked += 1
         if checked == 0:
             raise RuntimeError("Güvenlik kilidi: fapiPrivate URL bulunamadı.")
 
     async def connect(self) -> tuple[bool, str]:
         if not self.is_configured:
-            return False, "Demo API anahtarları ayarlı değil."
+            return False, f"{self.env_label} API anahtarları ayarlı değil."
         try:
             self._assert_demo_only()
             async with self._lock:
@@ -177,16 +202,48 @@ class BinanceDemoExecutor:
                     self._markets_loaded = True
                 # Verify key validity with lightweight balance read
                 bal = await self.exchange.fetch_balance()
-                # Enforce One-Way position mode (ignore -4059 already set)
-                try:
-                    await self.exchange.set_position_mode(False)
-                except Exception as exc:
-                    if "-4059" not in str(exc):
-                        pass
+                # Enforce One-Way position mode (fail-closed on Mainnet if Hedge Mode remains active)
+                dual_fn = getattr(self.exchange, "fapiPrivateGetPositionSideDual", None)
+                if callable(dual_fn):
+                    try:
+                        dual = await dual_fn({})
+                    except Exception:
+                        dual = None
+                    if isinstance(dual, dict) and bool(dual.get("dualSidePosition")):
+                        try:
+                            await self.exchange.set_position_mode(False)
+                        except Exception:
+                            pass
+                        try:
+                            dual_chk = await dual_fn({})
+                        except Exception:
+                            dual_chk = dual
+                        if isinstance(dual_chk, dict) and bool(dual_chk.get("dualSidePosition")):
+                            if self._is_live:
+                                self._connected = False
+                                msg = "Güvenlik kilidi: Hedge Mode aktif — Binance Futures hesabını Tek Yönlü (One-Way) moda alın."
+                                self.last_error_tr = msg
+                                return False, msg
+                else:
+                    try:
+                        await self.exchange.set_position_mode(False)
+                    except Exception as exc:
+                        if "-4059" not in str(exc) and self._is_live:
+                            pass
+                # Enforce Single-Asset margin mode on Mainnet (isolated margin fails in Multi-Asset Mode)
+                if self._is_live:
+                    ma_fn = getattr(self.exchange, "fapiPrivateGetMultiAssetsMargin", None)
+                    if callable(ma_fn):
+                        ma = await ma_fn({})
+                        if isinstance(ma, dict) and bool(ma.get("multiAssetsMargin")):
+                            self._connected = False
+                            msg = "Güvenlik kilidi: Multi-Asset Mode aktif — izole marjin için Single-Asset moda alın."
+                            self.last_error_tr = msg
+                            return False, msg
                 self._connected = True
                 self.last_error_tr = ""
                 usdt = float((bal.get("USDT") or {}).get("total") or 0.0)
-                return True, f"Demo bağlı ({ALLOWED_DEMO_HOST} | USDT: ${usdt:,.2f})"
+                return True, f"{self.env_label} bağlı ({self.allowed_host} | USDT: ${usdt:,.2f})"
         except Exception as exc:
             self._connected = False
             self.last_error_tr = self._safe_err(exc)
@@ -561,6 +618,18 @@ class BinanceDemoExecutor:
                     self._markets_loaded = True
                 if plan.symbol not in self.exchange.markets:
                     return DemoExecutionResult(ok=False, error_tr=f"{plan.symbol} demo borsada aktif değil.")
+
+                if self._is_live and self.min_free_usdt > 0:
+                    bal = await self.exchange.fetch_balance()
+                    free_u = float((bal.get("USDT") or {}).get("free") or 0.0)
+                    if free_u < self.min_free_usdt:
+                        return DemoExecutionResult(
+                            ok=False,
+                            error_tr=(
+                                f"Güvenlik kilidi: Borsa serbest bakiyesi (${free_u:.2f}) "
+                                f"dokunulmaz tampon (${self.min_free_usdt:.2f}) altında."
+                            ),
+                        )
 
                 existing_qty, _ = await self._get_position_size(plan.symbol)
                 if existing_qty > 0:

@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     top_n_pairs: int = 60
     min_quote_volume_usdt: float = 20_000_000.0
     account_equity_usdt: float = 100.0
-    risk_per_trade_pct: float = 1.5
+    risk_per_trade_pct: float = 1.0
     max_leverage: int = 20
 
     taker_fee_pct: float = 0.0005
@@ -41,12 +41,12 @@ class Settings(BaseSettings):
     auto_scan_cooldown_min: int = 30
     auto_scan_cooldown_1h_hours: int = 4
     auto_scan_max_alerts_per_cycle: int = 4
-    max_open_positions: int = 6
-    max_same_direction_positions: int = 3
+    max_open_positions: int = 4
+    max_same_direction_positions: int = 2
     be_exempt_from_quota: bool = False
     margin_reserve_pct: float = 0.30
-    max_open_risk_pct: float = 7.5
-    daily_loss_limit_r: float = 3.0
+    max_open_risk_pct: float = 5.0
+    daily_loss_limit_r: float = 2.5
 
     enable_setup_a_pullback: bool = False
     enable_setup_b_reversal: bool = False
@@ -76,6 +76,27 @@ class Settings(BaseSettings):
     demo_max_price_deviation_pct: float = 0.005
     demo_max_notional_usdt: float = 2000.0
     demo_filter_unsupported_pairs: bool = True
+
+    trading_env: str = "demo"
+    live_trading_enabled: bool = False
+    binance_live_api_key: str = ""
+    binance_live_api_secret: str = ""
+    live_max_notional_usdt: float = 200.0
+    live_db_path: str = "data/live_signals.db"
+
+    @property
+    def is_live_requested(self) -> bool:
+        return self.trading_env.strip().lower() == "live"
+
+    @property
+    def is_live_enabled(self) -> bool:
+        return self.is_live_requested and bool(self.live_trading_enabled)
+
+    @property
+    def effective_db_path(self) -> str:
+        if self.is_live_requested and self.db_path == "data/signals.db":
+            return self.live_db_path
+        return self.db_path
 
     @property
     def allowed_user_ids(self) -> set[int]:

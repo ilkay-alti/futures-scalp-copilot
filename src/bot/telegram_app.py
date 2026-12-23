@@ -49,7 +49,8 @@ BOT_COMMANDS = [
     BotCommand("stats", "Kurulum bazlı kazanma oranı ve R istatistiği"),
     BotCommand("durum", "Bot sağlığı, aktif kurulumlar ve son tarama"),
     BotCommand("demo", "Demo bakiye/pozisyon | /demo auto|manual|off"),
-    BotCommand("kill", "ACİL: Tüm demo emir/pozisyonları kapat"),
+    BotCommand("live", "Canlı hesap bakiye/pozisyon | /live auto|manual|off"),
+    BotCommand("kill", "ACİL: Tüm aktif emir/pozisyonları kapat"),
     BotCommand("clear", "Sohbetteki bot mesajlarını temizle"),
     BotCommand("help", "Tüm komutların açıklama ve kullanım rehberi"),
 ]
@@ -280,14 +281,26 @@ class ScalpTelegramBot:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.client = BinanceFuturesClient(cache_ttl_sec=settings.ohlcv_cache_ttl_sec)
-        self.journal = SignalJournal(db_path=settings.db_path)
-        self.demo = BinanceDemoExecutor(
-            api_key=settings.binance_demo_api_key,
-            api_secret=settings.binance_demo_api_secret,
-            allowed_user_ids=settings.allowed_user_ids,
-            max_price_deviation_pct=settings.demo_max_price_deviation_pct,
-            max_notional_usdt=settings.demo_max_notional_usdt,
-        )
+        self.journal = SignalJournal(db_path=settings.effective_db_path)
+        if settings.is_live_requested:
+            self.demo = BinanceDemoExecutor(
+                api_key=settings.binance_live_api_key,
+                api_secret=settings.binance_live_api_secret,
+                allowed_user_ids=settings.allowed_user_ids,
+                max_price_deviation_pct=settings.demo_max_price_deviation_pct,
+                max_notional_usdt=settings.live_max_notional_usdt,
+                is_live=True,
+                live_confirmed=settings.is_live_enabled,
+                min_free_usdt=round(settings.account_equity_usdt * max(0.0, settings.margin_reserve_pct), 2),
+            )
+        else:
+            self.demo = BinanceDemoExecutor(
+                api_key=settings.binance_demo_api_key,
+                api_secret=settings.binance_demo_api_secret,
+                allowed_user_ids=settings.allowed_user_ids,
+                max_price_deviation_pct=settings.demo_max_price_deviation_pct,
+                max_notional_usdt=settings.demo_max_notional_usdt,
+            )
         raw_dm = (settings.demo_execution_mode or "manual").strip().lower()
         self.demo_mode: str = raw_dm if raw_dm in ("off", "manual", "auto") else "manual"
         self.scan_lock = asyncio.Lock()
@@ -532,9 +545,18 @@ class ScalpTelegramBot:
         )
         return sig_id, rc, ""
 
+    def _env_tag(self) -> str:
+        return "🔴 CANLI" if self.demo.is_live else "🧪 Demo"
+
+    def _env_cmd(self) -> str:
+        return "/live" if self.demo.is_live else "/demo"
+
     def _format_demo_receipt_tr(self, sig_id: int, rc: DemoOrderReceipt, auto: bool = False) -> str:
         p = lambda v: self.client.format_price(rc.symbol, v)
-        hdr = "🤖 <b>OTOMATİK DEMO İŞLEM AÇILDI</b>" if auto else "✅ <b>DEMO İŞLEM AÇILDI</b>"
+        if self.demo.is_live:
+            hdr = "🔴 <b>OTOMATİK CANLI İŞLEM AÇILDI</b>" if auto else "🔴 <b>CANLI İŞLEM AÇILDI</b>"
+        else:
+            hdr = "🤖 <b>OTOMATİK DEMO İŞLEM AÇILDI</b>" if auto else "✅ <b>DEMO İŞLEM AÇILDI</b>"
         warn_txt = ("\n⚠️ " + " | ".join(html.escape(w) for w in rc.warnings_tr)) if rc.warnings_tr else ""
         return (
             f"{hdr} (#{sig_id})\n"
@@ -935,18 +957,21 @@ class ScalpTelegramBot:
             if bud["reserve_pct"] > 0
             else "Kapalı (Serbest)"
         )
+        env_hdr = "🔴 <b>Binance CANLI Hesabı</b>" if self.demo.is_live else "🧪 <b>Binance Demo Hesabı</b>"
+        host_note = f"<code>{self.demo.allowed_host}</code> (CANLI - çift kilitli)" if self.demo.is_live else f"<code>{self.demo.allowed_host}</code> (mainnet kilitli)"
+        cmd_lbl = self._env_cmd()
         lines = [
-            f"🧪 <b>Binance Demo Hesabı</b> ({html.escape(self._demo_status_label())})",
-            f"• Uç nokta: <code>demo-fapi.binance.com</code> (mainnet kilitli)",
+            f"{env_hdr} ({html.escape(self._demo_status_label())})",
+            f"• Uç nokta: {host_note}",
             f"• Toplam USDT: <b>${snap.usdt_total:,.2f}</b> | Serbest: <b>${snap.usdt_free:,.2f}</b>",
             f"• Boyutlandırma kasası: <b>${self.settings.account_equity_usdt:,.1f}</b> (Efektif: <b>${bud['eff_eq']:,.2f}</b> | Risk: <b>%{self.settings.risk_per_trade_pct:.2f}</b>)",
             f"• Tampon: <b>{res_txt}</b> | Marjin: <b>${bud['used_margin']:,.1f}</b> | Açık Risk: <b>${bud['open_risk_usdt']:,.2f}{or_lim}</b>",
-            f"• Demo kota: <b>{len(d_pool)}/{cap_tot}</b> (LONG <b>{d_long}/{cap_dir}</b> | SHORT <b>{d_short}/{cap_dir}</b>){be_txt}",
+            f"• Kota: <b>{len(d_pool)}/{cap_tot}</b> (LONG <b>{d_long}/{cap_dir}</b> | SHORT <b>{d_short}/{cap_dir}</b>){be_txt}",
             f"• Açık emir: {snap.open_orders_count} normal | {snap.open_trigger_orders_count} SL/TP",
             cb_line,
         ]
         if snap.positions:
-            lines.append("\n<b>Açık Demo Pozisyonlar:</b>")
+            lines.append(f"\n<b>Açık {self.demo.env_label} Pozisyonlar:</b>")
             for pos in snap.positions:
                 p = lambda v: self.client.format_price(pos.symbol, v)
                 lines.append(
@@ -955,8 +980,8 @@ class ScalpTelegramBot:
                     f"PnL: <b>{pos.unrealized_pnl:+.2f}$</b>"
                 )
         else:
-            lines.append("\nAçık demo pozisyon yok.")
-        lines.append("\n<i>Mod değiştir: <code>/demo auto</code> | <code>/demo manual</code> | <code>/demo off</code></i>")
+            lines.append(f"\nAçık {self.demo.env_label.lower()} pozisyon yok.")
+        lines.append(f"\n<i>Mod değiştir: <code>{cmd_lbl} auto</code> | <code>{cmd_lbl} manual</code> | <code>{cmd_lbl} off</code></i>")
         await self._reply(update.effective_message, "\n".join(lines), parse_mode=ParseMode.HTML)
 
     async def _finalize_demo_journal_close(
@@ -1067,6 +1092,8 @@ class ScalpTelegramBot:
 
         self.settings.account_equity_usdt = equity
         self.settings.risk_per_trade_pct = risk_pct
+        if self.demo.is_live:
+            self.demo.min_free_usdt = round(equity * max(0.0, float(self.settings.margin_reserve_pct)), 2)
         self.journal.set_setting("account_equity_usdt", str(equity))
         self.journal.set_setting("risk_per_trade_pct", str(risk_pct))
         if update.effective_message:
@@ -1710,8 +1737,9 @@ class ScalpTelegramBot:
                     pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
                     st_tr = STATUS_LABELS_TR.get(ev_r["new_status"], ev_r["new_status"])
                     px_txt = f" @ <code>{self.client.format_price(sym, ev_r['close_price'])}</code>" if ev_r.get("close_price") else ""
+                    cls_hdr = "🔴 <b>Canlı Pozisyon Kapandı" if self.demo.is_live else "🧪 <b>Demo Pozisyon Kapandı"
                     msg = (
-                        f"🧪 <b>Demo Pozisyon Kapandı (#{sig_id})</b>\n"
+                        f"{cls_hdr} (#{sig_id})</b>\n"
                         f"• <b>{html.escape(sym)}</b> ({direction}){px_txt}\n"
                         f"• Durum: <b>{html.escape(st_tr)}</b> — Kalan emirler temizlendi.\n"
                         f"• {exact_lbl}: <b>{ev_r['realized_r']:+.2f}R</b> (<b>{ev_r['realized_usdt']:+.2f}$</b>) | "
@@ -2146,16 +2174,17 @@ class ScalpTelegramBot:
             _log(f"Komut menüsü güncellenemedi: {exc}")
         if self.demo.is_configured:
             ok_d, msg_d = await self.demo.connect()
-            _log(f"Demo başlatma: {'OK' if ok_d else 'HATA'} — {msg_d}")
+            _log(f"{self.demo.env_label} başlatma: {'OK' if ok_d else 'HATA'} — {msg_d}")
         if self.settings.enable_liq_stream:
             self.liq_tracker.start()
         self._tracker_task = asyncio.create_task(self._tracker_loop(app))
         self._autoscan_task = asyncio.create_task(self._auto_scan_loop(app))
+        env_str = "LIVE" if self.demo.is_live else "DEMO"
         _log(
-            f"Bot hazır | top_n={self.settings.top_n_pairs} | "
+            f"Bot hazır | env={env_str} | top_n={self.settings.top_n_pairs} | "
             f"kasa=${self.settings.account_equity_usdt:,.1f} | "
             f"risk=%{self.settings.risk_per_trade_pct:.2f} | "
-            f"liq_stream={self.settings.enable_liq_stream} | demo={self.demo_mode if self.demo.is_configured else 'off'}"
+            f"liq_stream={self.settings.enable_liq_stream} | mode={self.demo_mode if self.demo.is_configured else 'off'}"
         )
 
     async def _post_shutdown(self, app: Application) -> None:
@@ -2186,7 +2215,7 @@ class ScalpTelegramBot:
         app.add_handler(CommandHandler(["portfoy", "portfolio"], self.cmd_portfolio))
         app.add_handler(CommandHandler("stats", self.cmd_stats))
         app.add_handler(CommandHandler(["durum", "status"], self.cmd_status))
-        app.add_handler(CommandHandler("demo", self.cmd_demo))
+        app.add_handler(CommandHandler(["demo", "live"], self.cmd_demo))
         app.add_handler(CommandHandler("kill", self.cmd_kill))
         app.add_handler(CommandHandler(["clear", "temizle"], self.cmd_clear))
         app.add_handler(CommandHandler("open", self.cmd_open))
