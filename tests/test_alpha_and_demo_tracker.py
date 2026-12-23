@@ -358,6 +358,8 @@ def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
     assert s.tbe_tp_r == 2.0 and s.tracker_interval_sec == 20
     s_def = Settings(_env_file=None, db_path=str(tmp_path / "def.db"), telegram_allowed_user_ids="123")
     assert s_def.account_equity_usdt == 100.0 and s_def.risk_per_trade_pct == 1.0
+    assert s_def.enable_setup_rsi_hook is False and s_def.max_sl_pct_1h == 0.055
+    assert s_def.require_1h_ema200_on_breakouts is True and s_def.max_breakout_wick_ratio == 0.40
 
     def _mk_plan(sym: str, direction: str = "LONG") -> object:
         sig = SetupSignal(
@@ -903,3 +905,70 @@ def test_maybe_send_daily_summary_once_in_window(tmp_path: Path) -> None:
     assert "2026-12-23 UTC" in msg and "1.80" in msg
     # Second call same day -> False
     assert asyncio.run(bot._maybe_send_daily_summary(fake_app, datetime(2026, 12, 24, 0, 15, tzinfo=timezone.utc))) is False
+
+
+def test_breakout_anti_wick_and_ema200_filters() -> None:
+    df = _make_1h_trend(n=320, end_utc="2026-12-10 20:00:00+00:00", slope=0.35, base=100.0)
+    flat_px = float(df["close"].iloc[-26])
+    for k in range(-25, -1):
+        df.iloc[k, df.columns.get_loc("open")] = flat_px
+        df.iloc[k, df.columns.get_loc("close")] = flat_px + (0.05 if k % 2 == 0 else -0.05)
+        df.iloc[k, df.columns.get_loc("high")] = flat_px + 0.15
+        df.iloc[k, df.columns.get_loc("low")] = flat_px - 0.15
+    df.iloc[-1, df.columns.get_loc("open")] = flat_px
+    df.iloc[-1, df.columns.get_loc("close")] = flat_px + 3.0
+    df.iloc[-1, df.columns.get_loc("low")] = flat_px - 0.1
+    df.iloc[-1, df.columns.get_loc("high")] = flat_px + 3.2  # clean wick
+    df.iloc[-1, df.columns.get_loc("volume")] = 3000.0
+
+    s_ok = Settings(
+        _env_file=None,
+        enable_setup_asia_bo=False, enable_setup_sqz_bo=True, enable_setup_rsi_hook=False,
+        enable_setup_d_crowded_squeeze=False, enable_setup_e_long_liq_flush=False,
+        require_1h_ema200_on_breakouts=True, max_breakout_wick_ratio=0.40,
+    )
+    assert evaluate_symbol_setup(
+        "AVAX/USDT:USDT", pd.DataFrame(), pd.DataFrame(), df, flat_px + 3.0, _btc_regime("BULLISH"),
+        DerivativesSnapshot(spread_pct=0.0001), s_ok, drop_live_bar=False,
+    ).signal is not None
+
+    # Heavy upper rejection wick (> 0.40) -> rejected
+    df_wick = df.copy()
+    df_wick.iloc[-1, df_wick.columns.get_loc("high")] = flat_px + 7.0  # wick = 4.0 / 7.1 = 0.56 > 0.40
+    assert evaluate_symbol_setup(
+        "AVAX/USDT:USDT", pd.DataFrame(), pd.DataFrame(), df_wick, flat_px + 3.0, _btc_regime("BULLISH"),
+        DerivativesSnapshot(spread_pct=0.0001), s_ok, drop_live_bar=False,
+    ).signal is None
+
+    # Close below 1h EMA200 -> rejected
+    e1h = enrich_indicators(df, drop_live_bar=False)
+    e1h.iloc[-1, e1h.columns.get_loc("ema200")] = float(e1h["close"].iloc[-1]) + 5.0
+    assert evaluate_symbol_setup(
+        "AVAX/USDT:USDT", pd.DataFrame(), pd.DataFrame(), e1h, flat_px + 3.0, _btc_regime("BULLISH"),
+        DerivativesSnapshot(spread_pct=0.0001), s_ok, precomputed=True,
+    ).signal is None
+
+
+def test_sync_watchdog_alerts_after_3_failures_and_recovers(tmp_path: Path) -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+
+    s = Settings(_env_file=None, db_path=str(tmp_path / "wd.db"), telegram_allowed_user_ids="123")
+    bot = ScalpTelegramBot(s)
+    bot._known_chats = {123}
+    fake_app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1))))
+
+    bot._reconcile_demo_positions = AsyncMock(side_effect=RuntimeError("DNS down"))  # type: ignore[method-assign]
+    asyncio.run(bot._run_sync_step(fake_app))
+    asyncio.run(bot._run_sync_step(fake_app))
+    assert fake_app.bot.send_message.call_count == 0
+    asyncio.run(bot._run_sync_step(fake_app))
+    assert fake_app.bot.send_message.call_count == 1
+    assert "Senkronizasyon Uyarısı" in fake_app.bot.send_message.call_args.kwargs["text"]
+    asyncio.run(bot._run_sync_step(fake_app))
+    assert fake_app.bot.send_message.call_count == 1  # no spam
+
+    bot._reconcile_demo_positions = AsyncMock(return_value=0)  # type: ignore[method-assign]
+    asyncio.run(bot._run_sync_step(fake_app))
+    assert fake_app.bot.send_message.call_count == 2
+    assert "Düzeldi" in fake_app.bot.send_message.call_args.kwargs["text"]
+    assert bot._sync_fail_streak == 0 and bot._sync_alerted is False

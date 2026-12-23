@@ -435,12 +435,38 @@ def _check_oi_expansion_breakout(
     return True, base_score, reasons
 
 
+def _passes_breakout_bar_quality(
+    direction: Direction,
+    row: pd.Series,
+    require_ema200: bool,
+    max_wick_ratio: float,
+) -> bool:
+    """Rejects breakouts below/above 1h EMA200 or with heavy rejection wicks (> max_wick_ratio)."""
+    if require_ema200 and "ema200" in row.index and pd.notna(row["ema200"]):
+        cl = float(row["close"])
+        e200 = float(row["ema200"])
+        if direction == "LONG" and cl <= e200:
+            return False
+        if direction == "SHORT" and cl >= e200:
+            return False
+    if max_wick_ratio > 0.0:
+        hi, lo, op, cl = float(row["high"]), float(row["low"]), float(row["open"]), float(row["close"])
+        rng = hi - lo
+        if rng > 0:
+            wick_rej = ((hi - max(op, cl)) / rng) if direction == "LONG" else ((min(op, cl) - lo) / rng)
+            if wick_rej > max_wick_ratio:
+                return False
+    return True
+
+
 def _check_asia_range_bo(
     direction: Direction,
     e1h: pd.DataFrame,
     bias_4h: str,
     btc_4h_bias: str = "NEUTRAL",
     require_btc_4h: bool = False,
+    require_ema200: bool = False,
+    max_wick_ratio: float = 0.0,
 ) -> tuple[bool, int, list[str]]:
     """Alpha Setup G (1h): 00-07 UTC Asian range breakout (07-16 UTC) aligned with closed 4h EMA20/50."""
     if not isinstance(e1h.index, pd.DatetimeIndex) or len(e1h) < 12:
@@ -452,6 +478,8 @@ def _check_asia_range_bo(
     ):
         return False, 0, []
     row = e1h.iloc[-1]
+    if not _passes_breakout_bar_quality(direction, row, require_ema200, max_wick_ratio):
+        return False, 0, []
     prev = e1h.iloc[-2]
     cl = float(row["close"])
     pcl = float(prev["close"])
@@ -494,6 +522,8 @@ def _check_bb_squeeze_bo(
     bias_4h: str,
     btc_4h_bias: str = "NEUTRAL",
     require_btc_4h: bool = False,
+    require_ema200: bool = False,
+    max_wick_ratio: float = 0.0,
 ) -> tuple[bool, int, list[str]]:
     """Alpha Setup I (1h): Prior BB width percentile < 25% + |BB_z| > 2.0 + vol >= 1.5x + closed 4h trend."""
     if len(e1h) < 105 or "bb_width_pct" not in e1h.columns:
@@ -505,6 +535,8 @@ def _check_bb_squeeze_bo(
     ):
         return False, 0, []
     row = e1h.iloc[-1]
+    if not _passes_breakout_bar_quality(direction, row, require_ema200, max_wick_ratio):
+        return False, 0, []
     prev_wp = e1h["bb_width_pct"].iloc[-2]
     bb_z = row["bb_z"]
     vr = float(row["vol_ratio"]) if pd.notna(row["vol_ratio"]) else 0.0
@@ -582,10 +614,12 @@ def has_1h_alpha_candidate(
     if btc_shock_blocks:
         return []
     req_b4 = settings.require_btc_4h_on_breakouts
+    req_e200 = settings.require_1h_ema200_on_breakouts
+    max_wk = settings.max_breakout_wick_ratio
     b4_btc = btc_regime.macro_4h_bias
-    if settings.enable_setup_asia_bo and _check_asia_range_bo(d, e1h, bias_4h, b4_btc, req_b4)[0]:
+    if settings.enable_setup_asia_bo and _check_asia_range_bo(d, e1h, bias_4h, b4_btc, req_b4, req_e200, max_wk)[0]:
         return [d]
-    if settings.enable_setup_sqz_bo and _check_bb_squeeze_bo(d, e1h, bias_4h, b4_btc, req_b4)[0]:
+    if settings.enable_setup_sqz_bo and _check_bb_squeeze_bo(d, e1h, bias_4h, b4_btc, req_b4, req_e200, max_wk)[0]:
         return [d]
     if settings.enable_setup_rsi_hook and _check_rsi_hook_pullback(d, e1h, bias_4h, b4_btc)[0]:
         return [d]
@@ -826,13 +860,15 @@ def evaluate_symbol_setup(
         if atr1h > 0:
             if settings.enable_setup_asia_bo and not btc_shock_blocks:
                 ok_g, pts_g, reasons_g = _check_asia_range_bo(
-                    dir_lit, e1h, bias_4h, btc_regime.macro_4h_bias, settings.require_btc_4h_on_breakouts
+                    dir_lit, e1h, bias_4h, btc_regime.macro_4h_bias, settings.require_btc_4h_on_breakouts,
+                    settings.require_1h_ema200_on_breakouts, settings.max_breakout_wick_ratio,
                 )
                 if ok_g:
                     matched.append(("ASIA_RANGE_BO", "1h", pts_g, reasons_g))
             if settings.enable_setup_sqz_bo and not btc_shock_blocks:
                 ok_i, pts_i, reasons_i = _check_bb_squeeze_bo(
-                    dir_lit, e1h, bias_4h, btc_regime.macro_4h_bias, settings.require_btc_4h_on_breakouts
+                    dir_lit, e1h, bias_4h, btc_regime.macro_4h_bias, settings.require_btc_4h_on_breakouts,
+                    settings.require_1h_ema200_on_breakouts, settings.max_breakout_wick_ratio,
                 )
                 if ok_i:
                     matched.append(("BB_SQUEEZE_BO", "1h", pts_i, reasons_i))

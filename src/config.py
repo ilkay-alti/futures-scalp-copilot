@@ -19,7 +19,7 @@ class Settings(BaseSettings):
 
     min_sl_pct: float = 0.0065
     max_sl_pct: float = 0.035
-    max_sl_pct_1h: float = 0.075
+    max_sl_pct_1h: float = 0.055
     min_net_rr_tp2: float = 1.25
     max_fee_to_sl_ratio: float = 0.30
     max_spread_pct: float = 0.0005
@@ -56,7 +56,7 @@ class Settings(BaseSettings):
     enable_setup_f_oi_breakout: bool = False
     enable_setup_asia_bo: bool = True
     enable_setup_sqz_bo: bool = True
-    enable_setup_rsi_hook: bool = True
+    enable_setup_rsi_hook: bool = False
     enable_rsi_heatmap_filter: bool = True
     rsi_heatmap_1h_min_pct: float = 60.0
     rsi_heatmap_15m_max_pct: float = 55.0
@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     enable_liq_stream: bool = True
     require_btc_1h_trend: bool = True
     require_btc_4h_on_breakouts: bool = True
+    require_1h_ema200_on_breakouts: bool = True
+    max_breakout_wick_ratio: float = 0.40
     block_vwap_reset_hours: bool = True
     enable_session_filter: bool = True
     session_start_utc: int = 7

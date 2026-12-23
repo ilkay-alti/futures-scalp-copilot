@@ -89,11 +89,57 @@ async def _run_backtest(
         await client.close()
 
 
+async def _run_check_live() -> int:
+    import os
+    import stat
+
+    settings = get_settings()
+    bot = ScalpTelegramBot(settings)
+    env_lbl = "LIVE (CANLI)" if settings.is_live_requested else "DEMO"
+    print(f"=== PRE-FLIGHT KONTROL ({env_lbl}) ===")
+    print(f"TRADING_ENV={settings.trading_env} | LIVE_TRADING_ENABLED={settings.live_trading_enabled} | HOST={bot.demo.allowed_host}")
+    print(f"DB={settings.effective_db_path} | Allowlist={len(settings.allowed_user_ids)} kullanıcı")
+    for p in (".env", "data", settings.effective_db_path):
+        if os.path.exists(p):
+            mode = oct(stat.S_IMODE(os.stat(p).st_mode))[2:]
+            print(f"İzin {p}: {mode}")
+    max_not = settings.live_max_notional_usdt if settings.is_live_requested else settings.demo_max_notional_usdt
+    print(
+        f"M2 Limitler: kasa=${settings.account_equity_usdt:.1f} | risk=%{settings.risk_per_trade_pct:.2f} | "
+        f"kota={settings.max_open_positions}/{settings.max_same_direction_positions} | "
+        f"açık_risk=%{settings.max_open_risk_pct:.1f} | tampon=%{int(settings.margin_reserve_pct*100)} | "
+        f"günlük=-{settings.daily_loss_limit_r:.1f}R | max_not=${max_not:.0f} | "
+        f"max_sl_1h=%{settings.max_sl_pct_1h*100:.1f}"
+    )
+    print(
+        f"Filtreler: ASIA_BO={settings.enable_setup_asia_bo} | SQZ_BO={settings.enable_setup_sqz_bo} | "
+        f"RSI_HOOK={settings.enable_setup_rsi_hook} | CROWDED={settings.enable_setup_d_crowded_squeeze} | "
+        f"LIQ_FLUSH={settings.enable_setup_e_long_liq_flush} | BTC4H={settings.require_btc_4h_on_breakouts} | "
+        f"EMA200={settings.require_1h_ema200_on_breakouts} | Wick<={settings.max_breakout_wick_ratio:.2f}"
+    )
+    try:
+        ok, msg = await bot.demo.connect()
+        print(f"Bağlantı (One-Way / Single-Asset): {'OK' if ok else 'HATA'} — {msg}")
+        if not ok:
+            return 1
+        snap = await bot.demo.fetch_account_snapshot()
+        print(
+            f"Hesap: toplam=${snap.usdt_total:,.2f} | serbest=${snap.usdt_free:,.2f} "
+            f"(tampon=${bot.demo.min_free_usdt:,.2f}) | açık_poz={len(snap.positions)} | "
+            f"emir={snap.open_orders_count} normal / {snap.open_trigger_orders_count} SL-TP"
+        )
+        return 0
+    finally:
+        await bot.demo.close()
+        await bot.client.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Binance USDT-M Kaldıraçlı Scalp Analiz ve Telegram Botu"
     )
     parser.add_argument("--scan-once", action="store_true", help="Canlı piyasa taramasını bir kez çalıştırır")
+    parser.add_argument("--check-live", action="store_true", help="0 emirle borsa bağlantısı, One-Way/Single-Asset ve M2 limitlerini doğrular")
     parser.add_argument("--symbol", type=str, default=None, help="--scan-once için tek sembol (örn. BTC)")
     parser.add_argument("--backtest", action="store_true", help="Geçmiş veride zero-lookahead backtest çalıştırır")
     parser.add_argument("--symbols", type=str, default="BTC,ETH,SOL", help="Backtest sembolleri (virgüllü)")
@@ -111,6 +157,9 @@ def main() -> int:
     parser.add_argument("--maker", action="store_true", help="Limit/Maker (%0.02 komisyon + %0.01 kayma) ile backtest")
     parser.add_argument("--no-session", action="store_true", help="07-16 UTC seans filtresini devre dışı bırak")
     args = parser.parse_args()
+
+    if args.check_live:
+        return asyncio.run(_run_check_live())
 
     if args.scan_once:
         return asyncio.run(_run_scan_once(args.symbol))

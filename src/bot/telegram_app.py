@@ -313,6 +313,8 @@ class ScalpTelegramBot:
         self.liq_tracker: LiveLiquidationTracker = LiveLiquidationTracker()
         self._known_chats: set[int] = set()
         self._warned_orphans: set[str] = set()
+        self._sync_fail_streak: int = 0
+        self._sync_alerted: bool = False
         self._chat_msg_ids: dict[int, set[int]] = {}
         self._started_at: float = time.time()
         self._last_scan_at: float | None = None
@@ -1997,12 +1999,7 @@ class ScalpTelegramBot:
                         )
                         await self._notify_targets(app, targets, msg)
 
-                try:
-                    d_upd = await self._reconcile_demo_positions(app)
-                    if d_upd:
-                        _log(f"Takipçi (demo): {d_upd} pozisyon güncellemesi")
-                except Exception as exc:
-                    _log(f"Demo pozisyon senkron hatası: {self.demo.safe_err(exc)}")
+                await self._run_sync_step(app)
 
                 try:
                     await self._maybe_send_daily_summary(app)
@@ -2013,6 +2010,42 @@ class ScalpTelegramBot:
             except Exception as exc:
                 _log(f"Takipçi döngüsü hatası: {self.demo.safe_err(exc)}")
                 await asyncio.sleep(10)
+
+    async def _run_sync_step(self, app: Application) -> int:
+        targets = self._known_chats or self.settings.allowed_user_ids
+        try:
+            d_upd = await self._reconcile_demo_positions(app)
+            if self._sync_alerted:
+                try:
+                    await self._notify_targets(
+                        app,
+                        targets,
+                        f"✅ <b>{self._env_tag()} Bağlantısı Düzeldi</b>\n• Senkronizasyon normale döndü.",
+                    )
+                except Exception:
+                    pass
+            self._sync_fail_streak = 0
+            self._sync_alerted = False
+            if d_upd:
+                _log(f"Takipçi ({self.demo.env_label.lower()}): {d_upd} pozisyon güncellemesi")
+            return d_upd
+        except Exception as exc:
+            err_s = self.demo.safe_err(exc)
+            self._sync_fail_streak += 1
+            _log(f"{self.demo.env_label} pozisyon senkron hatası ({self._sync_fail_streak}): {err_s}")
+            if self._sync_fail_streak >= 3 and not self._sync_alerted:
+                self._sync_alerted = True
+                try:
+                    await self._notify_targets(
+                        app,
+                        targets,
+                        f"⚠️ <b>{self._env_tag()} Senkronizasyon Uyarısı</b>\n"
+                        f"• Borsa bağlantısı üst üste <b>{self._sync_fail_streak}</b> kez başarısız oldu:\n"
+                        f"<code>{html.escape(err_s)}</code>",
+                    )
+                except Exception:
+                    pass
+            return 0
 
     async def _maybe_send_daily_summary(self, app: Application, now_utc: datetime | None = None) -> bool:
         """Sends one UTC daily summary at 00:05–00:30 UTC summarizing the previous UTC day."""
