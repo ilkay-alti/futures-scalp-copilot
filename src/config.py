@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     tbe_tp_r: float = 2.0
     enable_profit_lock_trailing: bool = True
     tracker_interval_sec: int = 20
+    daily_summary_enabled: bool = True
 
     db_path: str = "data/signals.db"
     ohlcv_cache_ttl_sec: int = 30
@@ -63,6 +64,7 @@ class Settings(BaseSettings):
     liq_trap_penalty_pts: int = 15
     enable_liq_stream: bool = True
     require_btc_1h_trend: bool = True
+    require_btc_4h_on_breakouts: bool = True
     block_vwap_reset_hours: bool = True
     enable_session_filter: bool = True
     session_start_utc: int = 7

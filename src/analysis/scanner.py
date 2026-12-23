@@ -334,7 +334,9 @@ async def scan_universe(
             and (not session_blocked)
             and _needs_5m_ac(pair, e1h, e15, btc_regime, hm_entry, settings)
         )
-        alpha_dirs: list[Direction] = has_1h_alpha_candidate(e1h, btc_regime, settings)
+        alpha_dirs: list[Direction] = has_1h_alpha_candidate(
+            e1h, btc_regime, settings, is_btc=(sym == "BTC/USDT:USDT")
+        )
         oi_dirs: list[Direction] = has_1h_oi_candidate(e1h, settings)
         if not needs_ac and not alpha_dirs and not oi_dirs:
             return None

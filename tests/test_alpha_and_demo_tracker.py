@@ -122,10 +122,25 @@ def test_bb_squeeze_bo_and_rsi_hook_and_btc_4h_alignment() -> None:
         enable_setup_d_crowded_squeeze=False, enable_setup_e_long_liq_flush=False,
     )
     res_sqz = evaluate_symbol_setup(
-        "AVAX/USDT:USDT", pd.DataFrame(), pd.DataFrame(), df, flat_px + 3.0, _btc_regime("NEUTRAL"),
+        "AVAX/USDT:USDT", pd.DataFrame(), pd.DataFrame(), df, flat_px + 3.0, _btc_regime("BULLISH"),
         DerivativesSnapshot(spread_pct=0.0001), s_sqz, drop_live_bar=False,
     )
     assert res_sqz.signal is not None and res_sqz.signal.setup_type == "BB_SQUEEZE_BO"
+
+    # BTC 4h BEARISH must block BB_SQUEEZE_BO LONG
+    res_sqz_bear = evaluate_symbol_setup(
+        "AVAX/USDT:USDT", pd.DataFrame(), pd.DataFrame(), df, flat_px + 3.0, _btc_regime("BEARISH"),
+        DerivativesSnapshot(spread_pct=0.0001), s_sqz, drop_live_bar=False,
+    )
+    assert res_sqz_bear.signal is None
+
+    # BTC 5m DUMP shock must block BB_SQUEEZE_BO LONG
+    btc_dump = BtcRegime(bias="BEARISH", shock="DUMP", last_close=50000.0, atr_5m=100.0, summary_tr="dump", macro_4h_bias="BULLISH")
+    res_sqz_dump = evaluate_symbol_setup(
+        "AVAX/USDT:USDT", pd.DataFrame(), pd.DataFrame(), df, flat_px + 3.0, btc_dump,
+        DerivativesSnapshot(spread_pct=0.0001), s_sqz, drop_live_bar=False,
+    )
+    assert res_sqz_dump.signal is None
 
     # RSI hook: precomputed e1h with RSI crossing 38 -> 43 green bar inside BULLISH 4h
     e1h = enrich_indicators(_make_1h_trend(n=320, end_utc="2026-12-10 20:00:00+00:00", slope=0.3), drop_live_bar=False)
@@ -754,3 +769,138 @@ def test_reconcile_skips_when_action_lock_held(tmp_path: Path) -> None:
 
     assert asyncio.run(_run()) == 0
     bot.demo.fetch_account_snapshot.assert_not_called()
+
+
+def test_demo_expiry_skips_profit_trail_and_closes_open(tmp_path: Path) -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+
+    s = Settings(
+        _env_file=None,
+        db_path=str(tmp_path / "exp.db"),
+        telegram_allowed_user_ids="123",
+        binance_demo_api_key="k",
+        binance_demo_api_secret="sec",
+        account_equity_usdt=100.0,
+        risk_per_trade_pct=1.5,
+    )
+    bot = ScalpTelegramBot(s)
+    bot._known_chats = {123}
+    bot.demo._connected = True
+    bot.client.format_price = MagicMock(side_effect=lambda sym, px: f"{float(px):.2f}")
+    fake_app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1))))
+
+    def _mk(sym: str):
+        sig = SetupSignal(
+            symbol=sym, direction="LONG", setup_type="BB_SQUEEZE_BO", setup_name_tr="t", signal_tf="1h",
+            score=80, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
+            signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
+            rsi14_5m=50.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
+        )
+        p, _ = build_trade_plan(sig, s)
+        assert p is not None
+        return p
+
+    created = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+    now = created + timedelta(hours=49)
+    sid_tr = bot.journal.add_signal(_mk("SOL/USDT:USDT"), created_at=created)
+    bot.journal.mark_signal_status(sid_tr, "PROFIT_TRAIL")
+    bot.journal.update_signal_meta(sid_tr, {"demo": True, "demo_sl_id": "sl1", "demo_sl_price": 101.8, "demo_peak_r": 1.6, "expiry_hours": 48})
+
+    sid_op = bot.journal.add_signal(_mk("AVAX/USDT:USDT"), created_at=created)
+    bot.journal.update_signal_meta(sid_op, {"demo": True, "demo_sl_id": "sl2", "demo_sl_price": 98.0, "expiry_hours": 48})
+
+    bot.demo.fetch_account_snapshot = AsyncMock(
+        return_value=DemoAccountSnapshot(
+            5000.0, 4990.0, [
+                DemoPosition("SOL/USDT:USDT", "LONG", 0.5, 100.0, 103.0, 1.5, 10, "isolated"),
+                DemoPosition("AVAX/USDT:USDT", "LONG", 0.5, 100.0, 100.2, 0.1, 10, "isolated"),
+            ], 0, 4
+        )
+    )
+    bot.demo.fetch_symbol_open_trigger_orders = AsyncMock(
+        return_value=[{"id": "sl1", "info": {"orderType": "STOP_MARKET"}}, {"id": "sl2", "info": {"orderType": "STOP_MARKET"}}, {"id": "tp", "info": {"orderType": "TAKE_PROFIT_MARKET"}}]
+    )
+    bot.demo.replace_stop_loss = AsyncMock(return_value=(True, "sl_new", ""))
+    bot.demo.close_symbol_position = AsyncMock(return_value=(True, 100.2, ""))
+    bot.demo.fetch_symbol_realized_pnl = AsyncMock(return_value=(0.10, 100.2))
+
+    upd = asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=now))
+    assert upd >= 1
+    bot.demo.close_symbol_position.assert_awaited_once_with("AVAX/USDT:USDT", client_tag=f"e{sid_op}")
+    assert bot.journal.get_signal_by_id(sid_op)["status"] == "EXPIRED"  # type: ignore[index]
+    assert bot.journal.get_signal_by_id(sid_tr)["closed_at"] is None  # type: ignore[index]
+
+
+def test_profit_trail_close_near_tp1_classifies_as_tp(tmp_path: Path) -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+
+    s = Settings(
+        _env_file=None,
+        db_path=str(tmp_path / "tpcls.db"),
+        telegram_allowed_user_ids="123",
+        binance_demo_api_key="k",
+        binance_demo_api_secret="sec",
+        account_equity_usdt=100.0,
+        risk_per_trade_pct=1.5,
+    )
+    bot = ScalpTelegramBot(s)
+    bot._known_chats = {123}
+    bot.demo._connected = True
+    bot.client.format_price = MagicMock(side_effect=lambda sym, px: f"{float(px):.2f}")
+    fake_app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1))))
+
+    sig = SetupSignal(
+        symbol="RIVER/USDT:USDT", direction="LONG", setup_type="BB_SQUEEZE_BO", setup_name_tr="t", signal_tf="1h",
+        score=80, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
+        signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
+        rsi14_5m=50.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
+    )
+    plan, _ = build_trade_plan(sig, s)
+    assert plan is not None
+    created = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+    sid = bot.journal.add_signal(plan, created_at=created)
+    bot.journal.mark_signal_status(sid, "PROFIT_TRAIL")
+    bot.journal.update_signal_meta(sid, {"demo": True, "demo_sl_id": "sl1", "demo_sl_price": 102.5})
+
+    bot.demo.fetch_account_snapshot = AsyncMock(return_value=DemoAccountSnapshot(5002.4, 5002.4, [], 0, 0))
+    bot.demo.cancel_symbol_orders = AsyncMock(return_value=0)
+    # close_px within 0.15 * sl_dist (0.30) of tp1 (104.0), even though realized ratio is 1.6R (< 1.75R)
+    bot.demo.fetch_symbol_realized_pnl = AsyncMock(return_value=(2.40, 103.85))
+    assert asyncio.run(bot._reconcile_demo_positions(fake_app, now_utc=created + timedelta(hours=2))) == 1
+    assert bot.journal.get_signal_by_id(sid)["status"] == "TP"  # type: ignore[index]
+
+
+def test_maybe_send_daily_summary_once_in_window(tmp_path: Path) -> None:
+    from src.bot.telegram_app import ScalpTelegramBot
+
+    s = Settings(
+        _env_file=None,
+        db_path=str(tmp_path / "ds.db"),
+        telegram_allowed_user_ids="123",
+        daily_summary_enabled=True,
+        account_equity_usdt=100.0,
+        risk_per_trade_pct=1.5,
+    )
+    bot = ScalpTelegramBot(s)
+    bot._known_chats = {123}
+    fake_app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1))))
+
+    sig = SetupSignal(
+        symbol="SOL/USDT:USDT", direction="LONG", setup_type="BB_SQUEEZE_BO", setup_name_tr="t", signal_tf="1h",
+        score=80, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
+        signal_bar_low=99.0, signal_bar_high=101.0, recent_5_low=98.0, recent_5_high=102.0,
+        rsi14_5m=50.0, adx14_15m=20.0, vol_ratio_5m=1.5, deriv=DerivativesSnapshot(), btc_regime=_btc_regime(),
+    )
+    plan, _ = build_trade_plan(sig, s)
+    assert plan is not None
+    sid = bot.journal.add_signal(plan, created_at=datetime(2026, 12, 23, 8, 0, tzinfo=timezone.utc))
+    bot.journal.close_signal_exact(sid, "TRAIL_WIN", 1.80, close_price=102.5, now_utc=datetime(2026, 12, 23, 14, 0, tzinfo=timezone.utc))
+
+    # Outside window -> False
+    assert asyncio.run(bot._maybe_send_daily_summary(fake_app, datetime(2026, 12, 24, 1, 0, tzinfo=timezone.utc))) is False
+    # Inside 00:05–00:30 UTC -> True, sends once
+    assert asyncio.run(bot._maybe_send_daily_summary(fake_app, datetime(2026, 12, 24, 0, 10, tzinfo=timezone.utc))) is True
+    msg = fake_app.bot.send_message.call_args.kwargs["text"]
+    assert "2026-12-23 UTC" in msg and "1.80" in msg
+    # Second call same day -> False
+    assert asyncio.run(bot._maybe_send_daily_summary(fake_app, datetime(2026, 12, 24, 0, 15, tzinfo=timezone.utc))) is False

@@ -344,3 +344,42 @@ def test_kill_all_closes_first_keeps_sl_on_failure_and_uses_raw_endpoints() -> N
     assert out["failed_positions"] == ["ETH/USDT:USDT"]
     cancelled_syms = {sym for sym, _ in fake.cancel_all_calls}
     assert cancelled_syms == {"SOL/USDT:USDT"}
+
+
+def test_open_plan_reanchors_sl_and_single_tp_to_fill_price() -> None:
+    from dataclasses import replace
+
+    ex = BinanceDemoExecutor("k", "s", allowed_user_ids={1}, max_price_deviation_pct=0.02)
+    asyncio.run(ex.close())
+    # Plan entry 100.0, SL 98.0 (dist 2.0), single TP 104.0 (dist 4.0)
+    # Actual Demo fill at 100.4 -> SL must re-anchor to 98.4, TP to 104.4
+    fake = _FakeDemoExchange(demo_price=100.4)
+    ex.exchange = fake  # type: ignore[assignment]
+    single_plan = replace(
+        _sample_plan(notional=100.0),
+        exit_mode="TBE",
+        tp1=104.0,
+        tp2=104.0,
+        tp3=104.0,
+        tp_weights=(1.0, 0.0, 0.0),
+    )
+    res = asyncio.run(ex.open_plan(single_plan, client_tag="rea"))
+    assert res.ok and res.receipt is not None
+    assert abs(res.receipt.sl_price - 98.4) < 1e-6
+    assert abs(res.receipt.tp_price - 104.4) < 1e-6
+    sl_ord = [o for o in fake.orders_created if o["type"] == "STOP_MARKET"][0]
+    tp_ord = [o for o in fake.orders_created if o["type"] == "TAKE_PROFIT_MARKET"][0]
+    assert abs(sl_ord["params"]["triggerPrice"] - 98.4) < 1e-6
+    assert abs(tp_ord["params"]["triggerPrice"] - 104.4) < 1e-6
+
+
+def test_safe_err_redacts_hmac_signature() -> None:
+    ex = BinanceDemoExecutor("mykey123", "mysec456", allowed_user_ids={1})
+    asyncio.run(ex.close())
+    raw = RuntimeError(
+        "GET https://demo-fapi.binance.com/fapi/v3/account?timestamp=1798018367053&signature=725f6d8336e06cc228a2acc0cce28db05bd4246163c7b182977c1f49c9ddc78d&recvWindow=10000"
+    )
+    cleaned = ex.safe_err(raw)
+    assert "725f6d8336e06cc228a2acc0cce28db0" not in cleaned
+    assert "signature=***" in cleaned
+    assert "recvWindow=10000" in cleaned

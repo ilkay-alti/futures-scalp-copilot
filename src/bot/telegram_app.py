@@ -502,14 +502,18 @@ class ScalpTelegramBot:
             be_r = max(0.5, float(self.settings.tbe_be_trigger_r))
             adj_be_trig = (rc.avg_price + be_r * sl_dist) if plan.direction == "LONG" else max(1e-9, rc.avg_price - be_r * sl_dist)
             adj_sl_t1 = rc.avg_price * (1.0 + plan.round_trip_cost_pct) if plan.direction == "LONG" else rc.avg_price * (1.0 - plan.round_trip_cost_pct)
-        adj_plan = dc_replace(
-            plan,
-            entry_price=rc.avg_price,
-            stop_loss=rc.sl_price,
-            sl_after_tp1=adj_sl_t1,
-            be_trigger_price=adj_be_trig,
-            quantity_coin=rc.filled_qty,
-        )
+        replace_kwargs: dict[str, Any] = {
+            "entry_price": rc.avg_price,
+            "stop_loss": rc.sl_price,
+            "sl_after_tp1": adj_sl_t1,
+            "be_trigger_price": adj_be_trig,
+            "quantity_coin": rc.filled_qty,
+        }
+        if getattr(rc, "tp_price", 0.0) and rc.tp_price > 0 and plan.exit_mode in ("TBE", "FIXED"):
+            replace_kwargs["tp1"] = rc.tp_price
+            replace_kwargs["tp2"] = rc.tp_price
+            replace_kwargs["tp3"] = rc.tp_price
+        adj_plan = dc_replace(plan, **replace_kwargs)
         sig_id = self.journal.add_signal(adj_plan, decision="APPROVED")
         self.journal.update_signal_meta(
             sig_id,
@@ -1671,7 +1675,17 @@ class ScalpTelegramBot:
                 if net_u is not None:
                     risk_u = max(1e-9, float(r.get("risk_usdt") or 1.0))
                     ratio = net_u / risk_u
-                    if r.get("status") == "PROFIT_TRAIL" and 0.05 <= ratio < 1.75:
+                    tp1_v = float(r.get("tp1") or 0.0)
+                    orig_sl_dist = abs(float(r["entry"]) - float(r["sl"]))
+                    tp_hit = False
+                    if close_px and close_px > 0 and tp1_v > 0 and orig_sl_dist > 0:
+                        if direction == "LONG":
+                            tp_hit = close_px >= tp1_v - 0.15 * orig_sl_dist
+                        else:
+                            tp_hit = close_px <= tp1_v + 0.15 * orig_sl_dist
+                    if tp_hit:
+                        status = "TP"
+                    elif r.get("status") == "PROFIT_TRAIL" and 0.05 <= ratio < 1.75:
                         status = "TRAIL_WIN"
                     elif ratio >= 0.30:
                         status = "TP"
@@ -1713,7 +1727,7 @@ class ScalpTelegramBot:
                 else (self.settings.signal_expiry_hours_1h if meta.get("signal_tf") == "1h" else self.settings.signal_expiry_hours)
             )
             exp_h = int(meta.get("expiry_hours") or default_exp)
-            if age_sec >= exp_h * 3600:
+            if age_sec >= exp_h * 3600 and r.get("status") != "PROFIT_TRAIL":
                 ok_c, fill_px, err_c = await self.demo.close_symbol_position(sym, client_tag=f"e{sig_id}")
                 if ok_c:
                     await asyncio.sleep(0.3)
@@ -1960,12 +1974,44 @@ class ScalpTelegramBot:
                     if d_upd:
                         _log(f"Takipçi (demo): {d_upd} pozisyon güncellemesi")
                 except Exception as exc:
-                    _log(f"Demo pozisyon senkron hatası: {exc}")
+                    _log(f"Demo pozisyon senkron hatası: {self.demo.safe_err(exc)}")
+
+                try:
+                    await self._maybe_send_daily_summary(app)
+                except Exception as exc:
+                    _log(f"Günlük özet hatası: {exc}")
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                _log(f"Takipçi döngüsü hatası: {exc}")
+                _log(f"Takipçi döngüsü hatası: {self.demo.safe_err(exc)}")
                 await asyncio.sleep(10)
+
+    async def _maybe_send_daily_summary(self, app: Application, now_utc: datetime | None = None) -> bool:
+        """Sends one UTC daily summary at 00:05–00:30 UTC summarizing the previous UTC day."""
+        if not self.settings.daily_summary_enabled:
+            return False
+        now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        if not (now.hour == 0 and 5 <= now.minute <= 30):
+            return False
+        yday_str = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+        if self.journal.get_setting("last_daily_summary_date") == yday_str:
+            return False
+        targets = self._known_chats or self.settings.allowed_user_ids
+        if not targets:
+            return False
+        ds = self.journal.get_daily_summary(yday_str, self.settings.account_equity_usdt)
+        bud = self._demo_budget_state()
+        msg = (
+            f"📊 <b>Günlük Özet ({yday_str} UTC)</b>\n"
+            f"• Kapanan işlem: <b>{ds['total']}</b> ({ds['wins']}W / {ds['losses']}L)\n"
+            f"• Dağılım: TP <b>{ds['tp']}</b> | İz Süren <b>{ds['trail_win']}</b> | SL <b>{ds['sl']}</b> | Süre <b>{ds['expired']}</b>\n"
+            f"• Günlük Net: <b>{ds['net_r']:+.2f}R</b> (<b>{ds['net_usdt']:+.2f}$</b>)\n"
+            f"• Güncel Kasa: <b>${ds['current_equity']:,.2f}</b>\n"
+            f"• Açık Demo: <b>{len(bud['demo_open'])}</b> | Açık Risk: <b>${bud['open_risk_usdt']:,.2f}</b>"
+        )
+        await self._notify_targets(app, targets, msg)
+        self.journal.set_setting("last_daily_summary_date", yday_str)
+        return True
 
     async def _auto_scan_loop(self, app: Application) -> None:
         while True:

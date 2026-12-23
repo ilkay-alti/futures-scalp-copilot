@@ -13,6 +13,7 @@ from src.risk.planner import TradePlan
 
 ALLOWED_DEMO_HOST = "demo-fapi.binance.com"
 _CID_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
+_SIG_RE = re.compile(r"(signature=)[^&\s\"']+", re.IGNORECASE)
 
 
 @dataclass
@@ -28,6 +29,7 @@ class DemoOrderReceipt:
     leverage: int = 1
     notional_usdt: float = 0.0
     warnings_tr: list[str] = field(default_factory=list)
+    tp_price: float = 0.0
 
 
 @dataclass
@@ -137,7 +139,11 @@ class BinanceDemoExecutor:
             msg = msg.replace(self._api_key, "***")
         if self._api_secret:
             msg = msg.replace(self._api_secret, "***")
+        msg = _SIG_RE.sub(r"\1***", msg)
         return msg.replace("\n", " ").strip()[:240]
+
+    def safe_err(self, exc: Exception) -> str:
+        return self._safe_err(exc)
 
     def _assert_demo_only(self) -> None:
         """Fail-closed security gate blocking any non-demo host or unrestricted Telegram bot."""
@@ -627,9 +633,13 @@ class BinanceDemoExecutor:
                 filled = self._round_qty(plan.symbol, filled) or qty
                 entry_filled_qty = filled
 
-                # Validate SL side against actual fill/mark before placing; if breached, flatten immediately
+                # Re-anchor SL & TP to actual fill price (avg_px) to preserve exact 1R/2R geometry
                 cur_mark = await self._get_mark_price(plan.symbol) or avg_px
-                sl_target = plan.stop_loss
+                orig_sl_dist = abs(plan.entry_price - plan.stop_loss)
+                if orig_sl_dist > 0 and avg_px > 0:
+                    sl_target = (avg_px - orig_sl_dist) if plan.direction == "LONG" else (avg_px + orig_sl_dist)
+                else:
+                    sl_target = plan.stop_loss
                 sl_valid = (sl_target < cur_mark) if plan.direction == "LONG" else (sl_target > cur_mark)
                 if not sl_valid:
                     fl = await self._emergency_flatten_unlocked(plan.symbol, plan.direction, filled, client_tag)
@@ -654,6 +664,7 @@ class BinanceDemoExecutor:
                 # Attach TP legs (best effort; position is already protected by server-side SL)
                 warnings: list[str] = []
                 tp_ids: list[str] = []
+                placed_tp_px = 0.0
                 exit_side = "sell" if plan.direction == "LONG" else "buy"
                 legs = [
                     ("tp1", plan.tp_weights[0], plan.tp1),
@@ -663,7 +674,12 @@ class BinanceDemoExecutor:
                 active_legs = [(lbl, w, px) for lbl, w, px in legs if w > 0 and px > 0]
                 if len(active_legs) == 1:
                     lbl, _, raw_px = active_legs[0]
-                    tp_px = self._round_price(plan.symbol, raw_px)
+                    orig_tp_dist = abs(raw_px - plan.entry_price)
+                    if orig_tp_dist > 0 and avg_px > 0:
+                        tp_raw = (avg_px + orig_tp_dist) if plan.direction == "LONG" else max(1e-9, avg_px - orig_tp_dist)
+                    else:
+                        tp_raw = raw_px
+                    tp_px = self._round_price(plan.symbol, tp_raw)
                     tp_side_ok = (tp_px > cur_mark) if plan.direction == "LONG" else (tp_px < cur_mark)
                     if not tp_side_ok:
                         warnings.append(f"{lbl.upper()} fiyat geçti, atlandı")
@@ -673,12 +689,14 @@ class BinanceDemoExecutor:
                         )
                         if tp_id:
                             tp_ids.append(tp_id)
+                            placed_tp_px = tp_px
                         elif tp_err:
                             warnings.append(f"{lbl.upper()} kurulamadı: {tp_err[:80]}")
                 else:
+                    delta = (avg_px - plan.entry_price) if avg_px > 0 else 0.0
                     rem_qty = filled
                     for idx, (lbl, w, raw_px) in enumerate(active_legs):
-                        tp_px = self._round_price(plan.symbol, raw_px)
+                        tp_px = self._round_price(plan.symbol, max(1e-9, raw_px + delta))
                         is_last = idx == len(active_legs) - 1
                         leg_qty = self._round_qty(plan.symbol, rem_qty if is_last else filled * w)
                         if leg_qty <= 0 or leg_qty * tp_px < min_not:
@@ -721,6 +739,7 @@ class BinanceDemoExecutor:
                         leverage=int(plan.recommended_leverage),
                         notional_usdt=filled * avg_px,
                         warnings_tr=warnings,
+                        tp_price=placed_tp_px,
                     ),
                 )
             except Exception as exc:

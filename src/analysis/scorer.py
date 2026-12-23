@@ -439,11 +439,17 @@ def _check_asia_range_bo(
     direction: Direction,
     e1h: pd.DataFrame,
     bias_4h: str,
+    btc_4h_bias: str = "NEUTRAL",
+    require_btc_4h: bool = False,
 ) -> tuple[bool, int, list[str]]:
     """Alpha Setup G (1h): 00-07 UTC Asian range breakout (07-16 UTC) aligned with closed 4h EMA20/50."""
     if not isinstance(e1h.index, pd.DatetimeIndex) or len(e1h) < 12:
         return False, 0, []
     if (direction == "LONG" and bias_4h != "BULLISH") or (direction == "SHORT" and bias_4h != "BEARISH"):
+        return False, 0, []
+    if require_btc_4h and (
+        (direction == "LONG" and btc_4h_bias != "BULLISH") or (direction == "SHORT" and btc_4h_bias != "BEARISH")
+    ):
         return False, 0, []
     row = e1h.iloc[-1]
     prev = e1h.iloc[-2]
@@ -486,11 +492,17 @@ def _check_bb_squeeze_bo(
     direction: Direction,
     e1h: pd.DataFrame,
     bias_4h: str,
+    btc_4h_bias: str = "NEUTRAL",
+    require_btc_4h: bool = False,
 ) -> tuple[bool, int, list[str]]:
     """Alpha Setup I (1h): Prior BB width percentile < 25% + |BB_z| > 2.0 + vol >= 1.5x + closed 4h trend."""
     if len(e1h) < 105 or "bb_width_pct" not in e1h.columns:
         return False, 0, []
     if (direction == "LONG" and bias_4h != "BULLISH") or (direction == "SHORT" and bias_4h != "BEARISH"):
+        return False, 0, []
+    if require_btc_4h and (
+        (direction == "LONG" and btc_4h_bias != "BULLISH") or (direction == "SHORT" and btc_4h_bias != "BEARISH")
+    ):
         return False, 0, []
     row = e1h.iloc[-1]
     prev_wp = e1h["bb_width_pct"].iloc[-2]
@@ -549,7 +561,12 @@ def _check_rsi_hook_pullback(
     ]
 
 
-def has_1h_alpha_candidate(e1h: pd.DataFrame, btc_regime: BtcRegime, settings: Settings) -> list[Direction]:
+def has_1h_alpha_candidate(
+    e1h: pd.DataFrame,
+    btc_regime: BtcRegime,
+    settings: Settings,
+    is_btc: bool = False,
+) -> list[Direction]:
     """Fast OHLCV-only 1h filter for validated Alpha Ensemble setups (ASIA_BO, SQZ_BO, RSI_HOOK)."""
     if not (settings.enable_setup_asia_bo or settings.enable_setup_sqz_bo or settings.enable_setup_rsi_hook):
         return []
@@ -559,11 +576,18 @@ def has_1h_alpha_candidate(e1h: pd.DataFrame, btc_regime: BtcRegime, settings: S
     if bias_4h == "NEUTRAL":
         return []
     d: Direction = "LONG" if bias_4h == "BULLISH" else "SHORT"
-    if settings.enable_setup_asia_bo and _check_asia_range_bo(d, e1h, bias_4h)[0]:
+    btc_shock_blocks = (not is_btc) and (
+        (d == "LONG" and btc_regime.shock == "DUMP") or (d == "SHORT" and btc_regime.shock == "PUMP")
+    )
+    if btc_shock_blocks:
+        return []
+    req_b4 = settings.require_btc_4h_on_breakouts
+    b4_btc = btc_regime.macro_4h_bias
+    if settings.enable_setup_asia_bo and _check_asia_range_bo(d, e1h, bias_4h, b4_btc, req_b4)[0]:
         return [d]
-    if settings.enable_setup_sqz_bo and _check_bb_squeeze_bo(d, e1h, bias_4h)[0]:
+    if settings.enable_setup_sqz_bo and _check_bb_squeeze_bo(d, e1h, bias_4h, b4_btc, req_b4)[0]:
         return [d]
-    if settings.enable_setup_rsi_hook and _check_rsi_hook_pullback(d, e1h, bias_4h, btc_regime.macro_4h_bias)[0]:
+    if settings.enable_setup_rsi_hook and _check_rsi_hook_pullback(d, e1h, bias_4h, b4_btc)[0]:
         return [d]
     return []
 
@@ -800,15 +824,19 @@ def evaluate_symbol_setup(
                     matched.append(("MOMENTUM_BREAKOUT", "5m", pts_c, reasons_c))
 
         if atr1h > 0:
-            if settings.enable_setup_asia_bo:
-                ok_g, pts_g, reasons_g = _check_asia_range_bo(dir_lit, e1h, bias_4h)
+            if settings.enable_setup_asia_bo and not btc_shock_blocks:
+                ok_g, pts_g, reasons_g = _check_asia_range_bo(
+                    dir_lit, e1h, bias_4h, btc_regime.macro_4h_bias, settings.require_btc_4h_on_breakouts
+                )
                 if ok_g:
                     matched.append(("ASIA_RANGE_BO", "1h", pts_g, reasons_g))
-            if settings.enable_setup_sqz_bo:
-                ok_i, pts_i, reasons_i = _check_bb_squeeze_bo(dir_lit, e1h, bias_4h)
+            if settings.enable_setup_sqz_bo and not btc_shock_blocks:
+                ok_i, pts_i, reasons_i = _check_bb_squeeze_bo(
+                    dir_lit, e1h, bias_4h, btc_regime.macro_4h_bias, settings.require_btc_4h_on_breakouts
+                )
                 if ok_i:
                     matched.append(("BB_SQUEEZE_BO", "1h", pts_i, reasons_i))
-            if settings.enable_setup_rsi_hook:
+            if settings.enable_setup_rsi_hook and not btc_shock_blocks:
                 ok_h, pts_h, reasons_h = _check_rsi_hook_pullback(dir_lit, e1h, bias_4h, btc_regime.macro_4h_bias)
                 if ok_h:
                     matched.append(("RSI_HOOK_PULLBACK", "1h", pts_h, reasons_h))

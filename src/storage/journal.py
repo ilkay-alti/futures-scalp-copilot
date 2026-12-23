@@ -123,6 +123,7 @@ class SignalJournal:
             "exit_mode": plan.exit_mode,
             "be_trigger_price": plan.be_trigger_price,
             "expiry_hours": plan.expiry_hours,
+            "btc_regime": plan.btc_summary_tr,
         }
         with self._connect() as conn:
             cur = conn.execute(
@@ -646,4 +647,55 @@ class SignalJournal:
             "today_pnl_usdt": today_pnl_usdt,
             "recent_trades": recent_trades,
             "by_setup": by_setup,
+        }
+
+    def get_daily_summary(self, date_utc: str, initial_equity: float) -> dict[str, Any]:
+        """Summarizes closed APPROVED signals for a given UTC date (YYYY-MM-DD)."""
+        with self._connect() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT * FROM signals
+                    WHERE decision = 'APPROVED' AND closed_at IS NOT NULL AND closed_at LIKE ?
+                    ORDER BY closed_at ASC, id ASC
+                    """,
+                    (f"{date_utc}%",),
+                ).fetchall()
+            ]
+        tp = trail_win = sl = expired = wins = losses = 0
+        net_r = net_usdt = 0.0
+        for r in rows:
+            st = str(r.get("status") or "")
+            rv = float(r.get("realized_r") or 0.0)
+            uv = float(r.get("realized_usdt") or 0.0)
+            if uv == 0.0 and rv != 0.0:
+                uv = rv * float(r.get("risk_usdt") or 0.0)
+            net_r += rv
+            net_usdt += uv
+            if uv > 0:
+                wins += 1
+            elif uv < 0:
+                losses += 1
+            if st == "TP":
+                tp += 1
+            elif st == "TRAIL_WIN":
+                trail_win += 1
+            elif st == "SL":
+                sl += 1
+            elif st == "EXPIRED":
+                expired += 1
+        pf = self.get_portfolio_summary(initial_equity)
+        return {
+            "date_utc": date_utc,
+            "total": len(rows),
+            "wins": wins,
+            "losses": losses,
+            "tp": tp,
+            "trail_win": trail_win,
+            "sl": sl,
+            "expired": expired,
+            "net_r": round(net_r, 4),
+            "net_usdt": round(net_usdt, 2),
+            "current_equity": pf["current_equity"],
         }
