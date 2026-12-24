@@ -141,6 +141,8 @@ class SignalJournal:
             "be_trigger_price": plan.be_trigger_price,
             "expiry_hours": plan.expiry_hours,
             "btc_regime": plan.btc_summary_tr,
+            "atr_1h": plan.atr_1h,
+            "rs72_vs_btc": plan.rs72_vs_btc,
         }
         with self._connect() as conn:
             cur = conn.execute(

@@ -11,7 +11,9 @@ class Settings(BaseSettings):
     top_n_pairs: int = 60
     min_quote_volume_usdt: float = 20_000_000.0
     account_equity_usdt: float = 100.0
-    risk_per_trade_pct: float = 1.0
+    risk_per_trade_pct: float = 1.5
+    enable_auto_compounding: bool = True
+    enable_rs72_ranking: bool = True
     max_leverage: int = 20
 
     taker_fee_pct: float = 0.0005
@@ -28,9 +30,12 @@ class Settings(BaseSettings):
     signal_expiry_hours: int = 12
     signal_expiry_hours_1h: int = 36
     signal_expiry_hours_tbe: int = 48
-    tbe_be_trigger_r: float = 1.0
-    tbe_tp_r: float = 2.0
+    tbe_be_trigger_r: float = 1.2
+    tbe_tp_r: float = 5.0
     enable_profit_lock_trailing: bool = True
+    chandelier_atr_mult_initial: float = 3.0
+    chandelier_atr_mult_tight: float = 2.0
+    chandelier_tight_trigger_r: float = 2.5
     tracker_interval_sec: int = 20
     daily_summary_enabled: bool = True
 

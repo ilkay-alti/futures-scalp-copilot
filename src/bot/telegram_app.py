@@ -28,6 +28,7 @@ from telegram.ext import (
     filters,
 )
 
+from src.analysis.indicators import enrich_indicators
 from src.analysis.market_map import LiveLiquidationTracker, RsiHeatmap
 from src.analysis.scanner import build_market_heatmap, scan_single_symbol, scan_universe
 from src.analysis.scorer import SETUP_NAMES_TR
@@ -187,6 +188,8 @@ def format_signal_card_tr(
     reasons_html = "\n".join(f"• {html.escape(r)}" for r in plan.reasons_tr)
 
     extra_lines: list[str] = []
+    if plan.rs72_vs_btc is not None:
+        extra_lines.append(f"⚡ <b>72s BTC Göreli Güç (RS72):</b> %{plan.rs72_vs_btc * 100:+.2f}")
     if plan.rsi_1h_pct is not None and plan.rsi_15m_pct is not None:
         extra_lines.append(f"🔥 <b>RSI Sırası:</b> 1s %{plan.rsi_1h_pct:.0f} | 15d %{plan.rsi_15m_pct:.0f}")
     if plan.liq_trap_price is not None:
@@ -204,7 +207,7 @@ def format_signal_card_tr(
     if plan.exit_mode in ("TBE", "FIXED") and w1 >= 0.99 and w2 <= 0 and w3 <= 0:
         tp1_line = f"✅ <b>Hedef TP (%100):</b> <code>{p(plan.tp1)}</code> (Net {plan.net_rr_tp1:.2f}R)\n"
         tp2_line = (
-            f"🛡️ <b>Başabaş Tetik (+1R):</b> <code>{p(plan.be_trigger_price)}</code> → Stop: <code>{p(plan.sl_after_tp1)}</code>\n"
+            f"🛡️ <b>BE + Chandelier Tetik:</b> <code>{p(plan.be_trigger_price)}</code> → BE: <code>{p(plan.sl_after_tp1)}</code>\n"
             if plan.exit_mode == "TBE" and plan.be_trigger_price > 0
             else ""
         )
@@ -312,6 +315,7 @@ class ScalpTelegramBot:
         self._last_notified: dict[str, float] = {}
         self._notified_1h_bars: dict[tuple[str, str], str] = {}
         self._heatmap_cache: tuple[float, RsiHeatmap, str, int] | None = None
+        self._live_atr1h_cache: dict[str, tuple[float, float]] = {}
         self.liq_tracker: LiveLiquidationTracker = LiveLiquidationTracker()
         self._known_chats: set[int] = set()
         self._warned_orphans: set[str] = set()
@@ -421,10 +425,9 @@ class ScalpTelegramBot:
         return "⚪ KAPALI"
 
     def _demo_budget_state(self) -> dict[str, Any]:
-        """Computes demo-isolated effective equity, 30% reserve floor, deployed margin, and open stop risk."""
+        """Computes demo/live isolated effective equity, 30% reserve floor, deployed margin, and open stop risk."""
         base_eq = max(1.0, float(self.settings.account_equity_usdt))
         reserve_pct = min(0.80, max(0.0, float(self.settings.margin_reserve_pct)))
-        reserve_floor = base_eq * reserve_pct
         closed_demo_usdt = 0.0
         with self.journal._connect() as conn:
             for row in conn.execute(
@@ -437,6 +440,7 @@ class ScalpTelegramBot:
                 if m.get("demo"):
                     closed_demo_usdt += float(row["realized_usdt"] or 0.0)
         eff_eq = max(0.0, base_eq + closed_demo_usdt)
+        reserve_floor = max(base_eq * reserve_pct, eff_eq * reserve_pct) if self.settings.enable_auto_compounding else (base_eq * reserve_pct)
         deployable_margin = max(0.0, eff_eq - reserve_floor)
 
         demo_open = [r for r in self.journal.get_open_signals() if self.journal.get_signal_meta(r).get("demo")]
@@ -470,12 +474,24 @@ class ScalpTelegramBot:
             "demo_open": demo_open,
         }
 
+    def _effective_settings(self) -> Settings:
+        """Returns Settings with compounded effective equity when enable_auto_compounding is active."""
+        if not self.settings.enable_auto_compounding:
+            return self.settings
+        bud = self._demo_budget_state()
+        eff_eq = bud["eff_eq"]
+        if self.demo.is_live:
+            eff_eq = max(10.0, min(10_000.0, eff_eq))
+        else:
+            eff_eq = max(10.0, eff_eq)
+        return self.settings.model_copy(update={"account_equity_usdt": round(eff_eq, 2)})
+
     async def _execute_demo_entry(self, plan: TradePlan) -> tuple[int | None, DemoOrderReceipt | None, str]:
-        """Enforces 1A portfolio caps, 30% untouched cash reserve, open-risk budget, and daily circuit breaker."""
+        """Enforces M10/M2 portfolio caps, 30% untouched cash reserve, auto-compounding, open-risk budget, and daily CB."""
         bud = self._demo_budget_state()
         demo_open = bud["demo_open"]
         if any(r["symbol"] == plan.symbol for r in demo_open):
-            return None, None, f"{plan.symbol} için zaten açık bir demo pozisyon var."
+            return None, None, f"{plan.symbol} için zaten açık bir {self.demo.env_label.lower()} pozisyon var."
 
         if bud["reserve_pct"] > 0 and bud["eff_eq"] <= bud["reserve_floor"]:
             return (
@@ -483,6 +499,36 @@ class ScalpTelegramBot:
                 None,
                 f"Dokunulmaz tampon kilidi aktif (Efektif kasa ${bud['eff_eq']:.2f} <= taban ${bud['reserve_floor']:.2f}).",
             )
+
+        if self.settings.enable_auto_compounding and bud["eff_eq"] > 0:
+            eff_eq = max(10.0, min(10_000.0, bud["eff_eq"])) if self.demo.is_live else max(10.0, bud["eff_eq"])
+            if self.demo.is_live:
+                self.demo.min_free_usdt = round(bud["reserve_floor"], 2)
+                self.demo.max_notional_usdt = max(
+                    float(self.settings.live_max_notional_usdt),
+                    min(2000.0, round(eff_eq * 2.0, 2)),
+                )
+            denom = max(1e-6, plan.sl_pct + plan.round_trip_cost_pct)
+            target_risk = eff_eq * (float(self.settings.risk_per_trade_pct) / 100.0)
+            target_notional = target_risk / denom
+            max_not_cap = float(self.demo.max_notional_usdt)
+            if target_notional > max_not_cap:
+                target_notional = max_not_cap
+                target_risk = target_notional * denom
+            lev = max(1, min(self.settings.max_leverage, int(plan.recommended_leverage)))
+            target_margin = target_notional / lev
+            if target_margin > eff_eq * 0.50:
+                target_margin = eff_eq * 0.50
+                target_notional = target_margin * lev
+                target_risk = target_notional * denom
+            if plan.entry_price > 0 and target_notional >= max(5.0, float(plan.min_notional)):
+                plan = dc_replace(
+                    plan,
+                    risk_usdt=target_risk,
+                    notional_usdt=target_notional,
+                    margin_usdt=target_margin,
+                    quantity_coin=target_notional / plan.entry_price,
+                )
 
         if self.settings.be_exempt_from_quota:
             if self.settings.max_open_positions > 0:
@@ -912,7 +958,8 @@ class ScalpTelegramBot:
             f"• Evren: <b>İlk {self.settings.top_n_pairs}</b> (min ${self.settings.min_quote_volume_usdt/1e6:.0f}M hacim)\n"
             f"• Aktif kurulumlar: <b>{self._active_setups_label()}</b>\n"
             f"• 1s Alpha: <b>{alpha_desc}</b> (Cool-down: {self.settings.auto_scan_cooldown_1h_hours}s)\n"
-            f"• Kasa / Risk: <b>${self.settings.account_equity_usdt:,.1f}</b> / <b>%{self.settings.risk_per_trade_pct:.2f}</b>\n"
+            f"• Kasa / Risk: <b>${self.settings.account_equity_usdt:,.1f}</b> / <b>%{self.settings.risk_per_trade_pct:.2f}</b> ({'Bileşik' if self.settings.enable_auto_compounding else 'Sabit'})\n"
+            f"• Çıkış / Sıralama: <b>TP {self.settings.tbe_tp_r:.1f}R | +{self.settings.tbe_be_trigger_r:.1f}R→BE + ATR Chandelier ({self.settings.chandelier_atr_mult_initial:.1f}→{self.settings.chandelier_atr_mult_tight:.1f}×ATR)</b> | <b>{'RS72' if self.settings.enable_rs72_ranking else 'Skor'}</b>\n"
             f"• Açık pozisyon: <b>{self.demo.env_label} {demo_cnt}/{self.settings.max_open_positions if self.settings.max_open_positions > 0 else '∞'}</b> | Kağıt {paper_cnt} (yön maks {self.settings.max_same_direction_positions if self.settings.max_same_direction_positions > 0 else '∞'})\n"
             f"• Canlı Liq WS: {ws_tr} | Heatmap önbellek: {hm_tr}\n"
             f"• {self._env_tag()} Yürütme: <b>{html.escape(self._demo_status_label())}</b>\n"
@@ -1178,7 +1225,7 @@ class ScalpTelegramBot:
                 res = await scan_single_symbol(
                     self.client,
                     query,
-                    self.settings,
+                    self._effective_settings(),
                     heatmap=self._get_fresh_heatmap(),
                     liq_tracker=self.liq_tracker if self.settings.enable_liq_stream else None,
                 )
@@ -1220,7 +1267,7 @@ class ScalpTelegramBot:
         async with self.scan_lock:
             output = await scan_universe(
                 self.client,
-                self.settings,
+                self._effective_settings(),
                 progress_cb=_progress,
                 liq_tracker=self.liq_tracker if self.settings.enable_liq_stream else None,
             )
@@ -1642,6 +1689,84 @@ class ScalpTelegramBot:
         return False
 
     @staticmethod
+    def _compute_adaptive_chandelier_sl(
+        direction: str,
+        entry: float,
+        orig_sl: float,
+        cost_pct: float,
+        peak_r: float,
+        peak_price: float,
+        live_atr_1h: float,
+        mark_price: float,
+        *,
+        be_trigger_r: float = 1.2,
+        tight_trigger_r: float = 2.5,
+        mult_initial: float = 3.0,
+        mult_tight: float = 2.0,
+    ) -> tuple[float, float] | None:
+        """M10 live-ATR adaptive Chandelier trailing stop above +be_trigger_r.
+
+        - Below +be_trigger_r (+1.2R): returns None (initial SL breathes undisturbed).
+        - At/above +be_trigger_r: locks at least breakeven+cost, then trails peak_price by
+          mult_initial (3.0x live 1h ATR) until +tight_trigger_r (+2.5R), tightening to
+          mult_tight (2.0x live 1h ATR) once profit >= +2.5R.
+        - Always clamps >= 0.15*sl_dist away from live mark_price so Binance never rejects the stop.
+        """
+        sl_dist = abs(entry - orig_sl)
+        if entry <= 0 or sl_dist <= 0 or peak_r < be_trigger_r:
+            return None
+        atr_use = live_atr_1h if (math.isfinite(live_atr_1h) and live_atr_1h > 0) else (sl_dist / 2.0)
+        mult = mult_tight if peak_r >= tight_trigger_r else mult_initial
+
+        if direction == "LONG":
+            be_base = entry * (1.0 + cost_pct)
+            ref_peak = max(peak_price, entry + peak_r * sl_dist) if peak_price > 0 else (entry + peak_r * sl_dist)
+            ch_sl = ref_peak - mult * atr_use
+            cand = max(be_base, ch_sl)
+            if mark_price > 0:
+                max_safe = mark_price - 0.15 * sl_dist
+                if cand > max_safe:
+                    cand = max_safe
+            if cand < be_base - 1e-12:
+                return None
+            locked_r = max(0.0, (cand - be_base) / sl_dist)
+        else:
+            be_base = max(1e-9, entry * (1.0 - cost_pct))
+            ref_peak = min(peak_price, max(1e-9, entry - peak_r * sl_dist)) if peak_price > 0 else max(1e-9, entry - peak_r * sl_dist)
+            ch_sl = max(1e-9, ref_peak + mult * atr_use)
+            cand = min(be_base, ch_sl)
+            if mark_price > 0:
+                min_safe = mark_price + 0.15 * sl_dist
+                if cand < min_safe:
+                    cand = min_safe
+            if cand > be_base + 1e-12:
+                return None
+            locked_r = max(0.0, (be_base - cand) / sl_dist)
+        return cand, round(locked_r, 2)
+
+    async def _get_live_atr_1h(self, symbol: str, fallback_atr: float) -> float:
+        """Returns latest closed 1h ATR14 cached for 5 minutes, falling back safely to entry ATR."""
+        now_m = time.monotonic()
+        cached = self._live_atr1h_cache.get(symbol)
+        if cached is not None and (now_m - cached[0]) < 300.0 and cached[1] > 0:
+            return cached[1]
+        try:
+            df1h = await self.client.fetch_ohlcv_df(symbol, "1h", limit=40, use_cache=True)
+            if df1h is not None and len(df1h) >= 20:
+                e1h = enrich_indicators(df1h, drop_live_bar=True)
+                if not e1h.empty and "atr14" in e1h.columns:
+                    val = float(e1h["atr14"].iloc[-1])
+                    sane_scale = fallback_atr <= 0 or (0.15 * fallback_atr <= val <= 4.0 * fallback_atr)
+                    if math.isfinite(val) and val > 0 and sane_scale:
+                        if len(self._live_atr1h_cache) > 100:
+                            self._live_atr1h_cache.clear()
+                        self._live_atr1h_cache[symbol] = (now_m, val)
+                        return val
+        except Exception:
+            pass
+        return fallback_atr
+
+    @staticmethod
     def _compute_profit_lock_sl(
         direction: str,
         entry: float,
@@ -1886,7 +2011,7 @@ class ScalpTelegramBot:
                                 f"• <b>{html.escape(sym)}</b> ({direction}) → <code>{self.client.format_price(sym, tp_px)}</code>",
                             )
 
-            # Live profit-lock trailing stop (updates every tracker_interval_sec from Demo mark_price; locks profit from +1.0R upward)
+            # Live M10 adaptive ATR Chandelier trailing stop (arms at +tbe_be_trigger_r -> BE + 3.0x->2.0x live 1h ATR)
             if self.settings.enable_profit_lock_trailing and exit_mode in ("TBE", "FIXED"):
                 entry_v = float(meta.get("demo_avg_price") or r["entry"])
                 orig_sl = float(r["sl"])
@@ -1899,10 +2024,46 @@ class ScalpTelegramBot:
                     )
                     prev_peak = float(meta.get("demo_peak_r") or 0.0)
                     peak_r = max(prev_peak, cur_r)
-                    if peak_r > prev_peak + 0.05:
-                        self.journal.update_signal_meta(sig_id, {"demo_peak_r": round(peak_r, 3)})
+                    prev_peak_px = float(meta.get("demo_peak_price") or 0.0)
+                    if prev_peak_px <= 0:
+                        prev_peak_px = (
+                            entry_v + prev_peak * sl_dist
+                            if direction == "LONG"
+                            else max(1e-9, entry_v - prev_peak * sl_dist)
+                        )
+                    peak_px = (
+                        max(prev_peak_px, pos.mark_price)
+                        if direction == "LONG"
+                        else min(prev_peak_px, pos.mark_price)
+                    )
+                    if peak_r > prev_peak + 0.05 or (
+                        (direction == "LONG" and peak_px > prev_peak_px * 1.001)
+                        or (direction == "SHORT" and peak_px < prev_peak_px * 0.999)
+                    ):
+                        self.journal.update_signal_meta(
+                            sig_id,
+                            {"demo_peak_r": round(peak_r, 3), "demo_peak_price": peak_px},
+                        )
                     cost = float(meta.get("round_trip_cost_pct", 0.0013))
-                    lock_res = self._compute_profit_lock_sl(direction, entry_v, orig_sl, cost, peak_r, pos.mark_price)
+                    be_trig = max(0.5, float(self.settings.tbe_be_trigger_r))
+                    lock_res = None
+                    if peak_r >= be_trig:
+                        fallback_atr = float(meta.get("atr_1h") or (sl_dist / 2.0))
+                        live_atr = await self._get_live_atr_1h(sym, fallback_atr)
+                        lock_res = self._compute_adaptive_chandelier_sl(
+                            direction,
+                            entry_v,
+                            orig_sl,
+                            cost,
+                            peak_r,
+                            peak_px,
+                            live_atr,
+                            pos.mark_price,
+                            be_trigger_r=be_trig,
+                            tight_trigger_r=float(self.settings.chandelier_tight_trigger_r),
+                            mult_initial=float(self.settings.chandelier_atr_mult_initial),
+                            mult_tight=float(self.settings.chandelier_atr_mult_tight),
+                        )
                     if lock_res is not None:
                         cand_sl, lock_r = lock_res
                         cur_sl = float(meta.get("demo_sl_price") or orig_sl)
@@ -1930,15 +2091,17 @@ class ScalpTelegramBot:
                                         "demo_sl_price": stored_sl,
                                         "demo_locked_r": round(lock_r, 2),
                                         "demo_peak_r": round(peak_r, 3),
+                                        "demo_peak_price": peak_px,
                                     },
                                 )
+                                lock_lbl = f"+{lock_r:.2f}R kâr kilidi" if lock_r > 0.0 else "Başabaş (BE) koruma"
                                 await self._notify_targets(
                                     app,
                                     targets,
-                                    f"🛡️ <b>İz Süren Stop Kârda Kilitlendi (#{sig_id})</b>\n"
+                                    f"🛡️ <b>Adaptif Chandelier Stop Güncellendi (#{sig_id})</b>\n"
                                     f"• <b>{html.escape(sym)}</b> ({direction}) zirve: <b>+{peak_r:.2f}R</b>\n"
                                     f"• Yeni SL (Mark): <code>{self.client.format_price(sym, stored_sl)}</code> "
-                                    f"(en az <b>+{lock_r:.2f}R</b> kâr kilidi)",
+                                    f"(<b>{lock_lbl}</b>)",
                                 )
                             else:
                                 if new_sl_id:
@@ -2154,7 +2317,7 @@ class ScalpTelegramBot:
                 async with self.scan_lock:
                     output = await scan_universe(
                         self.client,
-                        self.settings,
+                        self._effective_settings(),
                         liq_tracker=self.liq_tracker if self.settings.enable_liq_stream else None,
                         allowed_symbols=allowed_syms,
                     )

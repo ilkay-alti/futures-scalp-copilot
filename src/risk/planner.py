@@ -53,6 +53,8 @@ class TradePlan:
     liq_long_1h_usd: float | None = None
     liq_short_1h_usd: float | None = None
     signal_bar_ts: str = ""
+    atr_1h: float = 0.0
+    rs72_vs_btc: float | None = None
 
 
 def build_trade_plan(
@@ -171,7 +173,10 @@ def build_trade_plan(
 
     if exit_mode == "TBE":
         tp_weights = (1.0, 0.0, 0.0)
-        tp_split_label_tr = f"%100 Tek Hedef ({tp1_m:.1f}R) | +{be_r:.1f}R → Stop Başabaş ({expiry_hours}s)"
+        tp_split_label_tr = (
+            f"%100 Tek Hedef ({tp1_m:.1f}R) | +{be_r:.1f}R→BE + "
+            f"Canlı ATR Chandelier ({settings.chandelier_atr_mult_initial:.1f}→{settings.chandelier_atr_mult_tight:.1f}×ATR)"
+        )
     elif exit_mode == "FIXED":
         tp_weights = (1.0, 0.0, 0.0)
         tp_split_label_tr = f"%100 Tek Hedef ({tp1_m:.1f}R) ({expiry_hours}s)"
@@ -236,6 +241,7 @@ def build_trade_plan(
             liq_long_1h_usd=signal.deriv.liq_long_1h_usd,
             liq_short_1h_usd=signal.deriv.liq_short_1h_usd,
             signal_bar_ts=signal.signal_bar_ts,
+            atr_1h=signal.atr_1h,
         ),
         None,
     )

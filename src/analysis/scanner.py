@@ -70,6 +70,46 @@ def _expected_sl_dist(sig: SetupSignal) -> float:
     return 2.0 * sig.atr_5m
 
 
+def _compute_rs72_vs_btc(symbol: str, e1h: pd.DataFrame, ebtc1h: pd.DataFrame) -> float | None:
+    """Zero-lookahead 72h relative return of symbol vs BTC using strictly closed 1h bars."""
+    if symbol == "BTC/USDT:USDT":
+        return 0.0
+    if e1h.empty or ebtc1h.empty or len(e1h) < 73 or len(ebtc1h) < 73:
+        return None
+    try:
+        c_now = float(e1h["close"].iloc[-1])
+        c_prev = float(e1h["close"].iloc[-73])
+        b_now = float(ebtc1h["close"].iloc[-1])
+        b_prev = float(ebtc1h["close"].iloc[-73])
+        if c_prev <= 0 or b_prev <= 0 or c_now <= 0 or b_now <= 0:
+            return None
+        return (c_now / c_prev - 1.0) - (b_now / b_prev - 1.0)
+    except Exception:
+        return None
+
+
+def sort_plans_by_priority(plans: list[TradePlan], enable_rs72: bool = True) -> list[TradePlan]:
+    """Ranks candidate plans by directional 72h RS vs BTC (when enabled), falling back to score."""
+    if enable_rs72:
+        plans.sort(
+            key=lambda p: (
+                0 if p.rs72_vs_btc is not None else 1,
+                -(p.rs72_vs_btc * (1.0 if p.direction == "LONG" else -1.0)) if p.rs72_vs_btc is not None else 0.0,
+                -p.score,
+                p.symbol,
+            )
+        )
+    else:
+        plans.sort(
+            key=lambda p: (
+                -p.score,
+                -abs((p.rsi_1h_pct if p.rsi_1h_pct is not None else 50.0) - (p.rsi_15m_pct if p.rsi_15m_pct is not None else 50.0)),
+                p.symbol,
+            )
+        )
+    return plans
+
+
 def _apply_liq_map_and_evaluate(
     symbol: str,
     e5: pd.DataFrame,
@@ -427,6 +467,7 @@ async def scan_universe(
         plan, risk_err = build_trade_plan(res.signal, settings, min_notional=pair.min_notional)
         if plan is None:
             return None, f"{pair.symbol}: {risk_err}"
+        plan.rs72_vs_btc = _compute_rs72_vs_btc(pair.symbol, e1h, ebtc1h)
         return plan, None
 
     stage3_results = await asyncio.gather(*(_enrich_stage3(item) for item in shortlist))
@@ -438,13 +479,7 @@ async def scan_universe(
         elif err:
             near_misses.append(err)
 
-    plans.sort(
-        key=lambda p: (
-            -p.score,
-            -abs((p.rsi_1h_pct if p.rsi_1h_pct is not None else 50.0) - (p.rsi_15m_pct if p.rsi_15m_pct is not None else 50.0)),
-            p.symbol,
-        )
-    )
+    sort_plans_by_priority(plans, enable_rs72=settings.enable_rs72_ranking)
     if not plans and not near_misses and market_pulse:
         market_pulse.sort(key=lambda x: x[0], reverse=True)
         near_misses = [item[1] for item in market_pulse[:3]]
@@ -514,6 +549,7 @@ async def scan_single_symbol(
     e5 = enrich_indicators(df5, drop_live_bar=True)
     e15 = enrich_indicators(df15, drop_live_bar=True)
     e1h = enrich_indicators(df1h, drop_live_bar=True)
+    ebtc1h = enrich_indicators(btc_1h, drop_live_bar=True)
     res = _apply_liq_map_and_evaluate(
         symbol=pair.symbol,
         e5=e5,
@@ -543,5 +579,5 @@ async def scan_single_symbol(
             df_5m=df5,
             diagnostics_tr=[risk_err or "Risk parametreleri karşılanmadı."],
         )
-
+    plan.rs72_vs_btc = _compute_rs72_vs_btc(pair.symbol, e1h, ebtc1h)
     return SingleScanOutput(symbol=symbol, btc_regime=btc_regime, plan=plan, df_5m=df5)

@@ -106,11 +106,13 @@ async def _run_check_live() -> int:
             print(f"İzin {p}: {mode}")
     max_not = settings.live_max_notional_usdt if settings.is_live_requested else settings.demo_max_notional_usdt
     print(
-        f"M2 Limitler: kasa=${settings.account_equity_usdt:.1f} | risk=%{settings.risk_per_trade_pct:.2f} | "
+        f"M10 Limitler: kasa=${settings.account_equity_usdt:.1f} | risk=%{settings.risk_per_trade_pct:.2f} "
+        f"({'Bileşik' if settings.enable_auto_compounding else 'Sabit'}) | "
         f"kota={settings.max_open_positions}/{settings.max_same_direction_positions} | "
         f"açık_risk=%{settings.max_open_risk_pct:.1f} | tampon=%{int(settings.margin_reserve_pct*100)} | "
         f"günlük=-{settings.daily_loss_limit_r:.1f}R | max_not=${max_not:.0f} | "
-        f"max_sl_1h=%{settings.max_sl_pct_1h*100:.1f}"
+        f"TP={settings.tbe_tp_r:.1f}R | Chandelier={settings.chandelier_atr_mult_initial:.1f}→{settings.chandelier_atr_mult_tight:.1f}×ATR | "
+        f"RS72={settings.enable_rs72_ranking}"
     )
     print(
         f"Filtreler: ASIA_BO={settings.enable_setup_asia_bo} | SQZ_BO={settings.enable_setup_sqz_bo} | "
