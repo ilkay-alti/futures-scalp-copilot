@@ -450,12 +450,25 @@ def test_live_open_plan_blocks_below_reserve_floor_and_notional_cap() -> None:
         async def fetch_balance(self) -> dict[str, Any]:
             return {"USDT": {"total": 100.0, "free": 25.0}}
 
+        async def fapiPrivateGetPositionSideDual(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"dualSidePosition": False}
+
+        async def fapiPrivateGetMultiAssetsMargin(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"multiAssetsMargin": False}
+
     ex = BinanceDemoExecutor(
         "k", "s", allowed_user_ids={1}, is_live=True, live_confirmed=True, max_notional_usdt=200.0, min_free_usdt=30.0
     )
     asyncio.run(ex.close())
     fake = _LowBalExchange()
     ex.exchange = fake  # type: ignore[assignment]
+
+    # Before connect(), live open_plan MUST fail closed even if keys & live_confirmed are set
+    r_unconn = asyncio.run(ex.open_plan(_sample_plan(notional=100.0)))
+    assert not r_unconn.ok and "ön-kontrol" in r_unconn.error_tr.lower() and not fake.orders_created
+
+    ok_c, _ = asyncio.run(ex.connect())
+    assert ok_c and ex.is_connected
 
     r_cap = asyncio.run(ex.open_plan(_sample_plan(notional=250.0)))
     assert not r_cap.ok and "tavan" in r_cap.error_tr.lower() and not fake.orders_created

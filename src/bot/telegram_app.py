@@ -292,6 +292,7 @@ class ScalpTelegramBot:
                 is_live=True,
                 live_confirmed=settings.is_live_enabled,
                 min_free_usdt=round(settings.account_equity_usdt * max(0.0, settings.margin_reserve_pct), 2),
+                max_leverage=settings.max_leverage,
             )
         else:
             self.demo = BinanceDemoExecutor(
@@ -300,6 +301,7 @@ class ScalpTelegramBot:
                 allowed_user_ids=settings.allowed_user_ids,
                 max_price_deviation_pct=settings.demo_max_price_deviation_pct,
                 max_notional_usdt=settings.demo_max_notional_usdt,
+                max_leverage=settings.max_leverage,
             )
         raw_dm = (settings.demo_execution_mode or "manual").strip().lower()
         self.demo_mode: str = raw_dm if raw_dm in ("off", "manual", "auto") else "manual"
@@ -332,12 +334,21 @@ class ScalpTelegramBot:
             bars_raw = self.journal.get_setting("notified_1h_bars")
             if eq_raw is not None:
                 eq = float(eq_raw)
-                if eq > 0:
-                    self.settings.account_equity_usdt = eq
+                if math.isfinite(eq):
+                    if self.demo.is_live:
+                        if 10.0 <= eq <= 10_000.0:
+                            self.settings.account_equity_usdt = eq
+                    elif eq > 0:
+                        self.settings.account_equity_usdt = eq
             if rk_raw is not None:
                 rk = float(rk_raw)
-                if 0.1 <= rk <= 10.0:
+                max_rk = 3.0 if self.demo.is_live else 10.0
+                if math.isfinite(rk) and 0.1 <= rk <= max_rk:
                     self.settings.risk_per_trade_pct = rk
+            if self.demo.is_live:
+                self.demo.min_free_usdt = round(
+                    self.settings.account_equity_usdt * max(0.0, float(self.settings.margin_reserve_pct)), 2
+                )
             if auto_raw in ("true", "false"):
                 self.auto_scan_enabled = auto_raw == "true"
             if dm_raw in ("off", "manual", "auto"):
@@ -387,6 +398,8 @@ class ScalpTelegramBot:
     def _demo_ready(self, require_auto: bool = False) -> bool:
         if not (self.demo.is_configured and self.demo.has_allowed_users):
             return False
+        if self.demo.is_live and (not self.demo.is_live_confirmed or not self.demo.is_connected):
+            return False
         if require_auto:
             return self.demo_mode == "auto"
         return self.demo_mode in ("manual", "auto")
@@ -396,6 +409,10 @@ class ScalpTelegramBot:
             return "⚙️ Anahtar Yok"
         if not self.demo.has_allowed_users:
             return "🔒 Kilitli (ALLOWED_USER_IDS boş)"
+        if self.demo.is_live and not self.demo.is_live_confirmed:
+            return "🔒 Kilitli (LIVE_TRADING_ENABLED!=true)"
+        if self.demo.is_live and not self.demo.is_connected:
+            return "🔴 Kilitli (Bağlı Değil)"
         conn = "bağlı" if self.demo.is_connected else "hazır"
         if self.demo_mode == "auto":
             return f"🟢 OTO ({conn})"
@@ -589,7 +606,7 @@ class ScalpTelegramBot:
     def _is_authorized(self, update: Update) -> bool:
         allowed = self.settings.allowed_user_ids
         if not allowed:
-            return True
+            return False
         user = update.effective_user
         return user is not None and user.id in allowed
 
@@ -634,8 +651,9 @@ class ScalpTelegramBot:
 
     def _plan_keyboard(self, plan_key: str, symbol: str, signal_tf: str = "5m") -> InlineKeyboardMarkup:
         if self._demo_ready():
+            open_lbl = "🔴 Canlıda Aç" if self.demo.is_live else "✅ Demo'da Aç"
             action_row = [
-                InlineKeyboardButton("✅ Demo'da Aç", callback_data=f"approve:{plan_key}"),
+                InlineKeyboardButton(open_lbl, callback_data=f"approve:{plan_key}"),
                 InlineKeyboardButton("📝 Takip", callback_data=f"track:{plan_key}"),
                 InlineKeyboardButton("❌ Reddet", callback_data=f"reject:{plan_key}"),
             ]
@@ -872,17 +890,32 @@ class ScalpTelegramBot:
         open_all = self.journal.get_open_signals()
         demo_cnt = sum(1 for r in open_all if self.journal.get_signal_meta(r).get("demo"))
         paper_cnt = len(open_all) - demo_cnt
+        alpha_parts: list[str] = []
+        if self.settings.enable_setup_asia_bo:
+            alpha_parts.append("Asya 07–16 UTC")
+        cont_parts: list[str] = []
+        if self.settings.enable_setup_sqz_bo:
+            cont_parts.append("Sıkışma")
+        if self.settings.enable_setup_rsi_hook:
+            cont_parts.append("RSI")
+        if self.settings.enable_setup_d_crowded_squeeze:
+            cont_parts.append("OI")
+        if self.settings.enable_setup_e_long_liq_flush:
+            cont_parts.append("Liq")
+        if cont_parts:
+            alpha_parts.append("/".join(cont_parts) + " 7/24")
+        alpha_desc = " | ".join(alpha_parts) or "Kapalı"
         await self._reply(
             update.effective_message,
             "🩺 <b>Bot Sistem Durumu</b>\n"
             f"• Çalışma süresi: <b>{up_h}s {up_m}dk</b>\n"
             f"• Evren: <b>İlk {self.settings.top_n_pairs}</b> (min ${self.settings.min_quote_volume_usdt/1e6:.0f}M hacim)\n"
             f"• Aktif kurulumlar: <b>{self._active_setups_label()}</b>\n"
-            f"• 1s Alpha: <b>Asya 07–16 UTC | Sıkışma/RSI/OI 7/24</b> (Cool-down: {self.settings.auto_scan_cooldown_1h_hours}s)\n"
+            f"• 1s Alpha: <b>{alpha_desc}</b> (Cool-down: {self.settings.auto_scan_cooldown_1h_hours}s)\n"
             f"• Kasa / Risk: <b>${self.settings.account_equity_usdt:,.1f}</b> / <b>%{self.settings.risk_per_trade_pct:.2f}</b>\n"
-            f"• Açık pozisyon: <b>Demo {demo_cnt}/{self.settings.max_open_positions if self.settings.max_open_positions > 0 else '∞'}</b> | Kağıt {paper_cnt} (yön maks {self.settings.max_same_direction_positions if self.settings.max_same_direction_positions > 0 else '∞'})\n"
+            f"• Açık pozisyon: <b>{self.demo.env_label} {demo_cnt}/{self.settings.max_open_positions if self.settings.max_open_positions > 0 else '∞'}</b> | Kağıt {paper_cnt} (yön maks {self.settings.max_same_direction_positions if self.settings.max_same_direction_positions > 0 else '∞'})\n"
             f"• Canlı Liq WS: {ws_tr} | Heatmap önbellek: {hm_tr}\n"
-            f"• Demo Yürütme: <b>{html.escape(self._demo_status_label())}</b>\n"
+            f"• {self._env_tag()} Yürütme: <b>{html.escape(self._demo_status_label())}</b>\n"
             f"• Son oto-tarama: {html.escape(self._last_scan_summary)}",
             parse_mode=ParseMode.HTML,
         )
@@ -891,22 +924,37 @@ class ScalpTelegramBot:
         if not await self._guard(update) or not update.effective_message:
             return
         args = [a.lower() for a in (context.args or [])]
+        cmd_lbl = self._env_cmd()
         if not self.demo.is_configured:
-            await self._reply(
-                update.effective_message,
-                "⚙️ <b>Binance Demo API anahtarı ayarlı değil.</b>\n\n"
-                "1) <code>https://demo.binance.com</code> üzerinden yalnızca <b>Enable Futures</b> yetkili anahtar oluşturun.\n"
-                "2) <code>.env</code> dosyasına doğrudan ekleyin (sohbete yazmayın):\n"
-                "<code>BINANCE_DEMO_API_KEY=...</code>\n"
-                "<code>BINANCE_DEMO_API_SECRET=...</code>\n"
-                "3) Servisi yeniden başlatın: <code>systemctl --user restart futures-scalp-copilot</code>",
-                parse_mode=ParseMode.HTML,
-            )
+            if self.demo.is_live:
+                await self._reply(
+                    update.effective_message,
+                    "⚙️ <b>Binance CANLI API anahtarı ayarlı değil.</b>\n\n"
+                    "1) Binance Futures üzerinde yalnızca <b>Enable Futures</b> + <b>IP Whitelist</b> yetkili anahtar oluşturun (Çekim/Withdraw kapalı).\n"
+                    "2) <code>.env</code> dosyasına doğrudan ekleyin (sohbete yazmayın):\n"
+                    "<code>TRADING_ENV=live</code>\n"
+                    "<code>LIVE_TRADING_ENABLED=true</code>\n"
+                    "<code>BINANCE_LIVE_API_KEY=...</code>\n"
+                    "<code>BINANCE_LIVE_API_SECRET=...</code>\n"
+                    "3) Ön-kontrol: <code>python3 -m src.main --check-live</code> ve servisi yeniden başlatın.",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await self._reply(
+                    update.effective_message,
+                    "⚙️ <b>Binance Demo API anahtarı ayarlı değil.</b>\n\n"
+                    "1) <code>https://demo.binance.com</code> üzerinden yalnızca <b>Enable Futures</b> yetkili anahtar oluşturun.\n"
+                    "2) <code>.env</code> dosyasına doğrudan ekleyin (sohbete yazmayın):\n"
+                    "<code>BINANCE_DEMO_API_KEY=...</code>\n"
+                    "<code>BINANCE_DEMO_API_SECRET=...</code>\n"
+                    "3) Servisi yeniden başlatın: <code>systemctl --user restart futures-scalp-copilot</code>",
+                    parse_mode=ParseMode.HTML,
+                )
             return
         if not self.demo.has_allowed_users:
             await self._reply(
                 update.effective_message,
-                "🔒 Güvenlik kilidi: <code>TELEGRAM_ALLOWED_USER_IDS</code> boşken demo yürütme engellidir.",
+                f"🔒 Güvenlik kilidi: <code>TELEGRAM_ALLOWED_USER_IDS</code> boşken {self.demo.env_label.lower()} yürütme engellidir.",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -923,19 +971,19 @@ class ScalpTelegramBot:
                 self.demo_mode = "off"
                 self.journal.set_setting("demo_mode", "off")
             else:
-                await self._reply(update.effective_message, "Kullanım: <code>/demo auto|manual|off</code>", parse_mode=ParseMode.HTML)
+                await self._reply(update.effective_message, f"Kullanım: <code>{cmd_lbl} auto|manual|off</code>", parse_mode=ParseMode.HTML)
                 return
 
         if not self.demo.is_connected:
             ok, msg = await self.demo.connect()
             if not ok:
-                await self._reply(update.effective_message, f"❌ Demo bağlantı hatası: <code>{html.escape(msg)}</code>", parse_mode=ParseMode.HTML)
+                await self._reply(update.effective_message, f"❌ {self.demo.env_label} bağlantı hatası: <code>{html.escape(msg)}</code>", parse_mode=ParseMode.HTML)
                 return
 
         try:
             snap = await self.demo.fetch_account_snapshot()
         except Exception as exc:
-            await self._reply(update.effective_message, f"❌ Demo veri hatası: <code>{html.escape(self.demo._safe_err(exc))}</code>", parse_mode=ParseMode.HTML)
+            await self._reply(update.effective_message, f"❌ {self.demo.env_label} veri hatası: <code>{html.escape(self.demo._safe_err(exc))}</code>", parse_mode=ParseMode.HTML)
             return
 
         pf = self.journal.get_portfolio_summary(self.settings.account_equity_usdt)
@@ -1037,9 +1085,9 @@ class ScalpTelegramBot:
             _log(f"KILL SWITCH: iptal_sembol={res['cancelled_symbols']} | kapanan={closed_list}")
             return (
                 "🚨 <b>ACİL KAPATMA (KILL SWITCH) TAMAMLANDI</b>\n"
-                "• Demo modu: <b>KAPALI</b>\n"
+                f"• {self.demo.env_label} modu: <b>KAPALI</b>\n"
                 f"• Emir iptal edilen parite: <b>{res['cancelled_symbols']}</b>\n"
-                f"• Kapatılan demo pozisyonlar: <b>{html.escape(closed_list)}</b> (Günlük: {closed_j})"
+                f"• Kapatılan {self.demo.env_label.lower()} pozisyonlar: <b>{html.escape(closed_list)}</b> (Günlük: {closed_j})"
                 f"{errs}"
             )
 
@@ -1047,7 +1095,7 @@ class ScalpTelegramBot:
         if not await self._guard(update) or not update.effective_message:
             return
         if not self.demo.is_configured or not self.demo.has_allowed_users:
-            await self._reply(update.effective_message, "ℹ️ Aktif/yetkili Binance Demo hesabı yok.")
+            await self._reply(update.effective_message, f"ℹ️ Aktif/yetkili Binance {self.demo.env_label} hesabı yok.")
             return
         args = [a.lower() for a in (context.args or [])]
         if args and args[0] == "now":
@@ -1062,11 +1110,12 @@ class ScalpTelegramBot:
                 ]
             ]
         )
+        env_warn = "🔴 TÜM AÇIK CANLI" if self.demo.is_live else "Tüm açık demo"
         await self._reply(
             update.effective_message,
-            "⚠️ <b>ACİL KAPATMA ONAYI</b>\n"
-            "Tüm açık demo emirleri (SL/TP dahil) iptal edilecek, tüm açık demo pozisyonları piyasa emriyle kapatılacak "
-            "ve demo modu <b>KAPALI</b> yapılacak.",
+            f"⚠️ <b>ACİL KAPATMA ONAYI ({self._env_tag()})</b>\n"
+            f"{env_warn} emirleri (SL/TP dahil) iptal edilecek, tüm açık {self.demo.env_label.lower()} pozisyonları piyasa emriyle kapatılacak "
+            f"ve {self.demo.env_label.lower()} modu <b>KAPALI</b> yapılacak.",
             parse_mode=ParseMode.HTML,
             reply_markup=kb,
         )
@@ -1085,11 +1134,20 @@ class ScalpTelegramBot:
         try:
             equity = float(args[0])
             risk_pct = float(args[1])
-            if equity <= 0 or not (0.1 <= risk_pct <= 10.0):
+            if not (math.isfinite(equity) and math.isfinite(risk_pct)):
+                raise ValueError
+            if self.demo.is_live:
+                if not (10.0 <= equity <= 10_000.0) or not (0.1 <= risk_pct <= 3.0):
+                    raise ValueError
+            elif equity <= 0 or not (0.1 <= risk_pct <= 10.0):
                 raise ValueError
         except ValueError:
             if update.effective_message:
-                await update.effective_message.reply_text("Geçersiz değer. Kasa > 0 ve Risk %0.1 - %10.0 arasında olmalı.")
+                if self.demo.is_live:
+                    err_txt = "Geçersiz değer (CANLI kilit). Kasa $10 - $10,000 ve Risk %0.1 - %3.0 arasında olmalı."
+                else:
+                    err_txt = "Geçersiz değer. Kasa > 0 ve Risk %0.1 - %10.0 arasında olmalı."
+                await update.effective_message.reply_text(err_txt)
             return
 
         self.settings.account_equity_usdt = equity
@@ -2068,7 +2126,7 @@ class ScalpTelegramBot:
             f"• Dağılım: TP <b>{ds['tp']}</b> | İz Süren <b>{ds['trail_win']}</b> | SL <b>{ds['sl']}</b> | Süre <b>{ds['expired']}</b>\n"
             f"• Günlük Net: <b>{ds['net_r']:+.2f}R</b> (<b>{ds['net_usdt']:+.2f}$</b>)\n"
             f"• Güncel Kasa: <b>${ds['current_equity']:,.2f}</b>\n"
-            f"• Açık Demo: <b>{len(bud['demo_open'])}</b> | Açık Risk: <b>${bud['open_risk_usdt']:,.2f}</b>"
+            f"• Açık {self.demo.env_label}: <b>{len(bud['demo_open'])}</b> | Açık Risk: <b>${bud['open_risk_usdt']:,.2f}</b>"
         )
         await self._notify_targets(app, targets, msg)
         self.journal.set_setting("last_daily_summary_date", yday_str)
@@ -2168,10 +2226,10 @@ class ScalpTelegramBot:
                             open_symbols.add(plan.symbol)
                             text = f"{card}\n\n{self._format_demo_receipt_tr(d_id, d_rc, auto=True)}"
                             kb = self._approved_keyboard(key, d_id, plan.symbol, is_demo=True, signal_tf=plan.signal_tf)
-                            _log(f"Oto-demo açıldı: #{d_id} {plan.symbol} {plan.direction} qty={d_rc.filled_qty} @ {d_rc.avg_price}")
+                            _log(f"Oto-{self.demo.env_label.lower()} açıldı: #{d_id} {plan.symbol} {plan.direction} qty={d_rc.filled_qty} @ {d_rc.avg_price}")
                         else:
-                            _log(f"Oto-demo atlandı: {plan.symbol} ({plan.direction}) — {d_err}")
-                            text += f"\n\nℹ️ <i>Demo oto-emir atlandı: {html.escape(d_err)}</i>"
+                            _log(f"Oto-{self.demo.env_label.lower()} atlandı: {plan.symbol} ({plan.direction}) — {d_err}")
+                            text += f"\n\nℹ️ <i>{self.demo.env_label} oto-emir atlandı: {html.escape(d_err)}</i>"
                     for chat_id in targets:
                         try:
                             sent_m = await app.bot.send_message(

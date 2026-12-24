@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import sys
 
 from src.analysis.scanner import scan_single_symbol, scan_universe
@@ -134,7 +135,14 @@ async def _run_check_live() -> int:
         await bot.client.close()
 
 
+def configure_logging() -> None:
+    """Suppresses noisy HTTP client logs that could expose bot token URLs."""
+    for logger_name in ("httpx", "httpcore"):
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
+
+
 def main() -> int:
+    configure_logging()
     parser = argparse.ArgumentParser(
         description="Binance USDT-M Kaldıraçlı Scalp Analiz ve Telegram Botu"
     )

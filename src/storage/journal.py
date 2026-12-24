@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +19,22 @@ class SignalJournal:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
+        self._enforce_permissions()
+
+    def _enforce_permissions(self) -> None:
+        """Restricts SQLite DB file to owner-only (0600) and private parent dir to 0700."""
+        try:
+            parent_res = self.db_path.parent.resolve()
+            if parent_res not in (Path("/"), Path("/tmp"), Path("/var/tmp"), Path.home()):
+                if self.db_path.parent.stat().st_uid == os.getuid():
+                    os.chmod(self.db_path.parent, 0o700)
+        except OSError:
+            pass
+        try:
+            if self.db_path.exists():
+                os.chmod(self.db_path, 0o600)
+        except OSError:
+            pass
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)

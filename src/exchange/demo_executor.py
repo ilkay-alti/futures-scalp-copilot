@@ -15,6 +15,8 @@ ALLOWED_DEMO_HOST = "demo-fapi.binance.com"
 ALLOWED_LIVE_HOST = "fapi.binance.com"
 _CID_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
 _SIG_RE = re.compile(r"(signature=)[^&\s\"']+", re.IGNORECASE)
+_CRED_RE = re.compile(r"((?:apiKey|api_key|secret|X-MBX-APIKEY)[\"']?\s*[:=]\s*[\"']?)[^&\s\"',}]+", re.IGNORECASE)
+_TG_TOK_RE = re.compile(r"(bot)?\d{8,12}:[A-Za-z0-9_-]{30,}")
 
 
 @dataclass
@@ -99,6 +101,7 @@ class BinanceDemoExecutor:
         is_live: bool = False,
         live_confirmed: bool = False,
         min_free_usdt: float = 0.0,
+        max_leverage: int = 20,
     ) -> None:
         self._api_key = (api_key or "").strip()
         self._api_secret = (api_secret or "").strip()
@@ -108,6 +111,7 @@ class BinanceDemoExecutor:
         self._is_live = bool(is_live)
         self._live_confirmed = bool(live_confirmed)
         self.min_free_usdt = max(0.0, float(min_free_usdt))
+        self.max_leverage = max(1, min(125, int(max_leverage)))
         self._lock = asyncio.Lock()
         self._markets_loaded = False
         self._connected = False
@@ -132,6 +136,10 @@ class BinanceDemoExecutor:
     @property
     def is_live(self) -> bool:
         return self._is_live
+
+    @property
+    def is_live_confirmed(self) -> bool:
+        return self._live_confirmed
 
     @property
     def allowed_host(self) -> str:
@@ -160,6 +168,8 @@ class BinanceDemoExecutor:
         if self._api_secret:
             msg = msg.replace(self._api_secret, "***")
         msg = _SIG_RE.sub(r"\1***", msg)
+        msg = _CRED_RE.sub(r"\1***", msg)
+        msg = _TG_TOK_RE.sub(r"\1***", msg)
         return msg.replace("\n", " ").strip()[:240]
 
     def safe_err(self, exc: Exception) -> str:
@@ -202,12 +212,17 @@ class BinanceDemoExecutor:
                     self._markets_loaded = True
                 # Verify key validity with lightweight balance read
                 bal = await self.exchange.fetch_balance()
-                # Enforce One-Way position mode (fail-closed on Mainnet if Hedge Mode remains active)
+                # Enforce One-Way position mode (fail-closed on Mainnet if Hedge Mode remains active or check fails)
                 dual_fn = getattr(self.exchange, "fapiPrivateGetPositionSideDual", None)
                 if callable(dual_fn):
                     try:
                         dual = await dual_fn({})
-                    except Exception:
+                    except Exception as exc:
+                        if self._is_live:
+                            self._connected = False
+                            msg = f"Güvenlik kilidi: One-Way pozisyon modu doğrulanamadı ({self._safe_err(exc)})."
+                            self.last_error_tr = msg
+                            return False, msg
                         dual = None
                     if isinstance(dual, dict) and bool(dual.get("dualSidePosition")):
                         try:
@@ -224,22 +239,30 @@ class BinanceDemoExecutor:
                                 msg = "Güvenlik kilidi: Hedge Mode aktif — Binance Futures hesabını Tek Yönlü (One-Way) moda alın."
                                 self.last_error_tr = msg
                                 return False, msg
+                elif self._is_live:
+                    self._connected = False
+                    msg = "Güvenlik kilidi: One-Way pozisyon modu kontrol uç noktası bulunamadı."
+                    self.last_error_tr = msg
+                    return False, msg
                 else:
                     try:
                         await self.exchange.set_position_mode(False)
-                    except Exception as exc:
-                        if "-4059" not in str(exc) and self._is_live:
-                            pass
+                    except Exception:
+                        pass
                 # Enforce Single-Asset margin mode on Mainnet (isolated margin fails in Multi-Asset Mode)
                 if self._is_live:
                     ma_fn = getattr(self.exchange, "fapiPrivateGetMultiAssetsMargin", None)
-                    if callable(ma_fn):
-                        ma = await ma_fn({})
-                        if isinstance(ma, dict) and bool(ma.get("multiAssetsMargin")):
-                            self._connected = False
-                            msg = "Güvenlik kilidi: Multi-Asset Mode aktif — izole marjin için Single-Asset moda alın."
-                            self.last_error_tr = msg
-                            return False, msg
+                    if not callable(ma_fn):
+                        self._connected = False
+                        msg = "Güvenlik kilidi: Single-Asset marjin kontrol uç noktası bulunamadı."
+                        self.last_error_tr = msg
+                        return False, msg
+                    ma = await ma_fn({})
+                    if isinstance(ma, dict) and bool(ma.get("multiAssetsMargin")):
+                        self._connected = False
+                        msg = "Güvenlik kilidi: Multi-Asset Mode aktif — izole marjin için Single-Asset moda alın."
+                        self.last_error_tr = msg
+                        return False, msg
                 self._connected = True
                 self.last_error_tr = ""
                 usdt = float((bal.get("USDT") or {}).get("total") or 0.0)
@@ -597,11 +620,17 @@ class BinanceDemoExecutor:
             return False
 
     async def open_plan(self, plan: TradePlan, client_tag: str = "sig") -> DemoExecutionResult:
-        """Executes a TradePlan on Binance Demo with isolated margin, mandatory SL, and TP legs."""
+        """Executes a TradePlan on Binance Demo/Live with isolated margin, mandatory SL, and TP legs."""
         try:
             self._assert_demo_only()
         except Exception as exc:
             return DemoExecutionResult(ok=False, error_tr=self._safe_err(exc))
+
+        if self._is_live and not self._connected:
+            return DemoExecutionResult(
+                ok=False,
+                error_tr="Güvenlik kilidi: Canlı hesap ön-kontrolleri (One-Way/Single-Asset) doğrulanmadan emir açılamaz.",
+            )
 
         if plan.notional_usdt <= 0 or plan.notional_usdt > self.max_notional_usdt:
             return DemoExecutionResult(
@@ -617,34 +646,22 @@ class BinanceDemoExecutor:
                     await self.exchange.load_markets()
                     self._markets_loaded = True
                 if plan.symbol not in self.exchange.markets:
-                    return DemoExecutionResult(ok=False, error_tr=f"{plan.symbol} demo borsada aktif değil.")
-
-                if self._is_live and self.min_free_usdt > 0:
-                    bal = await self.exchange.fetch_balance()
-                    free_u = float((bal.get("USDT") or {}).get("free") or 0.0)
-                    if free_u < self.min_free_usdt:
-                        return DemoExecutionResult(
-                            ok=False,
-                            error_tr=(
-                                f"Güvenlik kilidi: Borsa serbest bakiyesi (${free_u:.2f}) "
-                                f"dokunulmaz tampon (${self.min_free_usdt:.2f}) altında."
-                            ),
-                        )
+                    return DemoExecutionResult(ok=False, error_tr=f"{plan.symbol} {self.env_label.lower()} borsada aktif değil.")
 
                 existing_qty, _ = await self._get_position_size(plan.symbol)
                 if existing_qty > 0:
-                    return DemoExecutionResult(ok=False, error_tr=f"{plan.symbol} için demo hesapta zaten açık pozisyon var.")
+                    return DemoExecutionResult(ok=False, error_tr=f"{plan.symbol} için {self.env_label.lower()} hesapta zaten açık pozisyon var.")
 
                 demo_px = await self._get_mark_price(plan.symbol)
                 if demo_px <= 0:
-                    return DemoExecutionResult(ok=False, error_tr="Demo anlık fiyatı alınamadı.")
+                    return DemoExecutionResult(ok=False, error_tr=f"{self.env_label} anlık fiyatı alınamadı.")
 
                 dev = abs(demo_px - plan.entry_price) / max(1e-9, plan.entry_price)
                 if dev > self.max_price_deviation_pct:
                     return DemoExecutionResult(
                         ok=False,
                         error_tr=(
-                            f"Fiyat sapma kilidi: Demo ({demo_px}) mainnet ({plan.entry_price}) "
+                            f"Fiyat sapma kilidi: {self.env_label} ({demo_px}) referans ({plan.entry_price}) "
                             f"farkı %{dev * 100:.2f} > %{self.max_price_deviation_pct * 100:.2f}"
                         ),
                     )
@@ -654,8 +671,24 @@ class BinanceDemoExecutor:
                 if qty <= 0 or qty * demo_px < min_not:
                     return DemoExecutionResult(
                         ok=False,
-                        error_tr=f"Demo miktar/tutar ({qty} ≈ ${qty * demo_px:.2f}) minimum sınır (${min_not:.2f}) altında.",
+                        error_tr=f"{self.env_label} miktar/tutar ({qty} ≈ ${qty * demo_px:.2f}) minimum sınır (${min_not:.2f}) altında.",
                     )
+
+                lev = max(1, min(self.max_leverage, int(plan.recommended_leverage)))
+
+                if self._is_live and self.min_free_usdt > 0:
+                    bal = await self.exchange.fetch_balance()
+                    free_u = float((bal.get("USDT") or {}).get("free") or 0.0)
+                    est_margin = (qty * demo_px) / max(1, lev)
+                    post_free = free_u - est_margin
+                    if free_u < self.min_free_usdt or post_free < self.min_free_usdt:
+                        return DemoExecutionResult(
+                            ok=False,
+                            error_tr=(
+                                f"Güvenlik kilidi: Serbest bakiye (${free_u:.2f}) - tahmini marjin (${est_margin:.2f}) = "
+                                f"${post_free:.2f} < dokunulmaz tampon (${self.min_free_usdt:.2f})."
+                            ),
+                        )
 
                 # Isolate margin and set safe leverage before entering
                 try:
@@ -663,7 +696,7 @@ class BinanceDemoExecutor:
                 except Exception as exc:
                     if "-4046" not in str(exc) and "No need to change margin type" not in str(exc):
                         return DemoExecutionResult(ok=False, error_tr=f"İzole marjin ayarlanamadı: {self._safe_err(exc)}")
-                await self.exchange.set_leverage(int(plan.recommended_leverage), plan.symbol)
+                await self.exchange.set_leverage(lev, plan.symbol)
 
                 # Clean any stale orders on this symbol before opening
                 await self._cancel_symbol_orders_unlocked(plan.symbol)
@@ -805,7 +838,7 @@ class BinanceDemoExecutor:
                         sl_order_id=sl_id,
                         sl_price=sl_px,
                         tp_order_ids=tp_ids,
-                        leverage=int(plan.recommended_leverage),
+                        leverage=lev,
                         notional_usdt=filled * avg_px,
                         warnings_tr=warnings,
                         tp_price=placed_tp_px,

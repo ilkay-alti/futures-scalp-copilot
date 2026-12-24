@@ -55,6 +55,7 @@ class BinanceFuturesClient:
         self.exchange = ccxt.binanceusdm(
             {
                 "enableRateLimit": True,
+                "timeout": 15000,
                 "options": {"defaultType": "future"},
             }
         )
@@ -301,11 +302,20 @@ class BinanceFuturesClient:
         df = self._rows_to_df(rows)
         if use_cache and since is None and not df.empty:
             self._ohlcv_cache[cache_key] = (now, df)
-            if len(self._ohlcv_cache) > 250:
-                expired = [k for k, (ts, _) in self._ohlcv_cache.items() if now - ts >= self._cache_ttl_sec]
-                for k in expired:
-                    self._ohlcv_cache.pop(k, None)
+            self._prune_ohlcv_cache(now)
         return df.copy()
+
+    def _prune_ohlcv_cache(self, now: float | None = None) -> None:
+        if len(self._ohlcv_cache) <= 250:
+            return
+        ts_now = time.monotonic() if now is None else now
+        expired = [k for k, (ts, _) in self._ohlcv_cache.items() if ts_now - ts >= self._cache_ttl_sec]
+        for k in expired:
+            self._ohlcv_cache.pop(k, None)
+        if len(self._ohlcv_cache) > 500:
+            oldest = sorted(self._ohlcv_cache.items(), key=lambda x: x[1][0])[: len(self._ohlcv_cache) - 500]
+            for k, _ in oldest:
+                self._ohlcv_cache.pop(k, None)
 
     async def fetch_ohlcv_paginated(self, symbol: str, timeframe: str, total_bars: int) -> pd.DataFrame:
         """Fetches >1000 historical OHLCV bars cleanly in batches (Binance caps since-queries at 1000)."""
