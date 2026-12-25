@@ -62,6 +62,7 @@ def test_closed_candle_non_repainting() -> None:
 
 def test_setup_a_trend_pullback_long_and_risk_plan() -> None:
     settings = Settings(
+        _env_file=None,
         min_signal_score=55,
         min_net_rr_tp2=1.25,
         enable_setup_a_pullback=True,
@@ -149,6 +150,7 @@ def test_setup_a_trend_pullback_long_and_risk_plan() -> None:
 
 def test_setup_b_extreme_reversal_15m() -> None:
     settings = Settings(
+        _env_file=None,
         min_signal_score=55,
         min_net_rr_tp2=1.25,
         enable_setup_b_reversal=True,
@@ -200,6 +202,7 @@ def test_setup_b_extreme_reversal_15m() -> None:
 
 def test_setup_c_momentum_breakout_5m() -> None:
     settings = Settings(
+        _env_file=None,
         min_signal_score=55,
         min_net_rr_tp2=1.25,
         enable_setup_a_pullback=True,
@@ -241,7 +244,7 @@ def test_setup_c_momentum_breakout_5m() -> None:
 
 
 def test_btc_shock_and_funding_veto() -> None:
-    settings = Settings(enable_session_filter=False, block_vwap_reset_hours=False)
+    settings = Settings(_env_file=None, enable_session_filter=False, block_vwap_reset_hours=False)
     df1h = _make_trend_df(n=230, start=80.0, step=0.3, freq="1h")
     df15m = _make_trend_df(n=230, start=100.0, step=0.2, freq="15min")
     df5m = _make_trend_df(n=230, start=120.0, step=0.15, freq="5min")
@@ -270,7 +273,7 @@ def test_btc_shock_and_funding_veto() -> None:
 
 
 def test_risk_planner_rejects_micro_stop_fee_erosion() -> None:
-    settings = Settings(min_sl_pct=0.0040, max_sl_pct=0.035)
+    settings = Settings(_env_file=None, min_sl_pct=0.0040, max_sl_pct=0.035)
     sig = SetupSignal(
         symbol="BTC/USDT:USDT",
         direction="LONG",
@@ -320,7 +323,7 @@ def test_small_account_min_notional_and_adaptive_tp_split() -> None:
         btc_regime=_neutral_btc(),
     )
     # $100 equity, 1% risk = $1 -> notional ~ $107 -> min_notional=50 -> 2-way 50/50 split!
-    s_100_1pct = Settings(account_equity_usdt=100.0, risk_per_trade_pct=1.0)
+    s_100_1pct = Settings(_env_file=None, account_equity_usdt=100.0, risk_per_trade_pct=1.0)
     plan_2way, err2 = build_trade_plan(sig, s_100_1pct, min_notional=50.0)
     assert err2 is None and plan_2way is not None
     assert plan_2way.tp_weights == (0.5, 0.5, 0.0)
@@ -339,6 +342,7 @@ def test_small_account_min_notional_and_adaptive_tp_split() -> None:
 
 def test_counter_btc_trend_veto_on_altcoins() -> None:
     settings = Settings(
+        _env_file=None,
         min_signal_score=55,
         min_net_rr_tp2=1.25,
         enable_setup_a_pullback=True,
@@ -391,6 +395,7 @@ def test_counter_btc_trend_veto_on_altcoins() -> None:
 
     # Also verify BTC 1h macro veto when require_btc_1h_trend=True
     s_macro = Settings(
+        _env_file=None,
         min_signal_score=55,
         min_net_rr_tp2=1.25,
         enable_setup_a_pullback=True,
@@ -441,6 +446,7 @@ def test_session_vwap_reset_and_1h_setup_c_and_setup_b_toggle() -> None:
         btc_regime=_neutral_btc(),
         deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
         settings=Settings(
+            _env_file=None,
             enable_setup_a_pullback=True,
             enable_setup_asia_bo=False,
             enable_setup_sqz_bo=False,
@@ -466,6 +472,7 @@ def test_session_vwap_reset_and_1h_setup_c_and_setup_b_toggle() -> None:
         btc_regime=_neutral_btc(),
         deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
         settings=Settings(
+            _env_file=None,
             enable_setup_a_pullback=True,
             enable_setup_asia_bo=False,
             enable_setup_sqz_bo=False,
@@ -498,11 +505,11 @@ def test_session_vwap_reset_and_1h_setup_c_and_setup_b_toggle() -> None:
         live_price=don_hi + 0.12,
         btc_regime=_neutral_btc(),
         deriv=DerivativesSnapshot(funding_rate=0.0, spread_pct=0.0002),
-        settings=Settings(min_signal_score=55, enable_setup_c_breakout=True, enable_session_filter=False, block_vwap_reset_hours=False),
+        settings=Settings(_env_file=None, min_signal_score=55, enable_setup_c_breakout=True, enable_session_filter=False, block_vwap_reset_hours=False),
         drop_live_bar=True,
     )
     assert res_c.signal is None
 
     # 4. Setup B and Setup C disabled by default
-    assert Settings().enable_setup_b_reversal is False
-    assert Settings().enable_setup_c_breakout is False
+    assert Settings(_env_file=None).enable_setup_b_reversal is False
+    assert Settings(_env_file=None).enable_setup_c_breakout is False

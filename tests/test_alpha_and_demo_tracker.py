@@ -71,6 +71,7 @@ def test_asia_range_bo_triggers_and_rejects_outside_window() -> None:
     df.iloc[-1, df.columns.get_loc("volume")] = 2000.0
 
     s = Settings(
+        _env_file=None,
         enable_setup_asia_bo=True,
         enable_setup_sqz_bo=False,
         enable_setup_rsi_hook=False,
@@ -118,6 +119,7 @@ def test_bb_squeeze_bo_and_rsi_hook_and_btc_4h_alignment() -> None:
     df.iloc[-1, df.columns.get_loc("volume")] = 3000.0
 
     s_sqz = Settings(
+        _env_file=None,
         enable_setup_asia_bo=False, enable_setup_sqz_bo=True, enable_setup_rsi_hook=False,
         enable_setup_d_crowded_squeeze=False, enable_setup_e_long_liq_flush=False,
     )
@@ -150,6 +152,7 @@ def test_bb_squeeze_bo_and_rsi_hook_and_btc_4h_alignment() -> None:
     e1h.iloc[-1, e1h.columns.get_loc("open")] = c_last - 1.0
 
     s_hk = Settings(
+        _env_file=None,
         enable_setup_asia_bo=False, enable_setup_sqz_bo=False, enable_setup_rsi_hook=True,
         enable_setup_d_crowded_squeeze=False, enable_setup_e_long_liq_flush=False,
     )
@@ -185,7 +188,7 @@ def test_planner_setup_e_fixed_2r_and_d_tbe_3r() -> None:
 
 def test_journal_skips_demo_and_handles_tbe_and_fixed(tmp_path: Path) -> None:
     j = SignalJournal(db_path=str(tmp_path / "j.db"))
-    s = Settings(account_equity_usdt=100.0, risk_per_trade_pct=1.0)
+    s = Settings(_env_file=None, account_equity_usdt=100.0, risk_per_trade_pct=1.0)
     sig = SetupSignal(
         symbol="ETH/USDT:USDT", direction="LONG", setup_type="ASIA_RANGE_BO", setup_name_tr="t", signal_tf="1h",
         score=82, signal_close=100.0, live_price=100.0, atr_5m=0.0, atr_15m=0.0, atr_1h=1.0,
@@ -263,6 +266,7 @@ def test_reconcile_demo_positions_protects_sl_moves_be_and_settles_exact(tmp_pat
     from src.bot.telegram_app import ScalpTelegramBot
 
     s = Settings(
+        _env_file=None,
         db_path=str(tmp_path / "j.db"),
         telegram_allowed_user_ids="123",
         binance_demo_api_key="k",
@@ -343,6 +347,7 @@ def test_1a_strict_quota_and_30pct_margin_reserve_guard(tmp_path: Path) -> None:
     from src.exchange.demo_executor import DemoExecutionResult, DemoOrderReceipt
 
     s = Settings(
+        _env_file=None,
         db_path=str(tmp_path / "q.db"),
         telegram_allowed_user_ids="123",
         binance_demo_api_key="k",
@@ -414,6 +419,7 @@ def test_unlimited_demo_mode_allows_multiple_symbols_but_blocks_duplicate(tmp_pa
     from src.exchange.demo_executor import DemoExecutionResult, DemoOrderReceipt
 
     s = Settings(
+        _env_file=None,
         db_path=str(tmp_path / "u.db"),
         telegram_allowed_user_ids="123",
         binance_demo_api_key="k",
@@ -461,6 +467,7 @@ def test_profit_lock_trailing_steps_up_and_never_moves_back(tmp_path: Path) -> N
     from src.bot.telegram_app import ScalpTelegramBot
 
     s = Settings(
+        _env_file=None,
         db_path=str(tmp_path / "tr.db"),
         telegram_allowed_user_ids="123",
         binance_demo_api_key="k",
@@ -556,6 +563,7 @@ def test_be_trail_upgrades_to_profit_trail_and_classifies_trail_win(tmp_path: Pa
     from src.bot.telegram_app import ScalpTelegramBot
 
     s = Settings(
+        _env_file=None,
         db_path=str(tmp_path / "be_up.db"),
         telegram_allowed_user_ids="123",
         binance_demo_api_key="k",
@@ -638,6 +646,7 @@ def test_reconcile_alerts_on_kritik_sl_and_untracked_orphan(tmp_path: Path) -> N
     from src.bot.telegram_app import ScalpTelegramBot
 
     s = Settings(
+        _env_file=None,
         db_path=str(tmp_path / "alert.db"),
         telegram_allowed_user_ids="123",
         binance_demo_api_key="k",

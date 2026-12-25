@@ -114,6 +114,7 @@ def test_setups_d_e_f_bypass_session_and_build_1h_plan() -> None:
     df1h_d.loc[sig_i, "volume"] = 2200.0
     live_d = float(df1h_d.loc[sig_i, "close"])
     settings = Settings(
+        _env_file=None,
         account_equity_usdt=100.0,
         risk_per_trade_pct=2.0,
         enable_session_filter=True,
@@ -179,7 +180,7 @@ def test_setups_d_e_f_bypass_session_and_build_1h_plan() -> None:
     df1h_f.loc[df1h_f.index[-2], "close"] = hi24 + 0.5
     df1h_f.loc[df1h_f.index[-2], "high"] = hi24 + 0.8
     df1h_f.loc[df1h_f.index[-2], "volume"] = 2500.0
-    assert Settings().enable_setup_f_oi_breakout is False
+    assert Settings(_env_file=None).enable_setup_f_oi_breakout is False
     res_f = evaluate_symbol_setup(
         "SOL/USDT:USDT",
         df5,
@@ -209,7 +210,7 @@ def test_rsi_heatmap_filter_and_liq_trap_penalty_on_setup_c() -> None:
     df5.loc[sig_i, "volume"] = 2500.0
     live = don_hi + 0.12
     btc = BtcRegime("BULLISH", "NONE", 90000.0, 120.0, "Yükseliş", "BULLISH")
-    st = Settings(enable_setup_c_breakout=True, enable_session_filter=False, block_vwap_reset_hours=False, min_signal_score=55, min_net_rr_tp2=1.25)
+    st = Settings(_env_file=None, enable_setup_c_breakout=True, enable_session_filter=False, block_vwap_reset_hours=False, min_signal_score=55, min_net_rr_tp2=1.25)
 
     # Bad heatmap rank (1h weak 30%, 15m hot 80%) -> vetoed
     bad = evaluate_symbol_setup(

@@ -176,7 +176,7 @@ def test_journal_approve_reject_manual_close_and_portfolio(tmp_path: Path) -> No
 
 
 def test_backtest_zero_lookahead_and_inf_pf_format() -> None:
-    settings = Settings(min_signal_score=50)
+    settings = Settings(_env_file=None, min_signal_score=50)
     idx_5m = pd.date_range("2026-12-01 00:00:00+00:00", periods=320, freq="5min")
     idx_15m = pd.date_range("2026-11-28 00:00:00+00:00", periods=300, freq="15min")
     idx_1h = pd.date_range("2026-11-20 00:00:00+00:00", periods=300, freq="1h")
